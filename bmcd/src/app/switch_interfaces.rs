@@ -24,7 +24,7 @@
 //! [`with_interfaces_lock`], so one confirm cannot overwrite the other.
 
 use crate::app::address_document::{
-    hook_argument, parse, resolv_conf, AddressDocument, INTERFACE, MARKER,
+    hook_argument, parse, resolv_conf, AddressDocument, INTERFACE, MARKER, NFS_HOOK_LINE,
 };
 use crate::app::switch_applier::{
     interface_name, is_best_effort, plan, Command, BOND, BOND_LACP_RATE, BOND_MIIMON, BOND_MODE,
@@ -246,7 +246,7 @@ fn significant_lines(text: &str) -> Vec<&str> {
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         // The old image ran this hook. It is not part of the file we write
         // anymore, and a board that still has it is still the stock file.
-        .filter(|l| *l != "pre-up /etc/network/nfs_check")
+        .filter(|l| *l != NFS_HOOK_LINE)
         .collect()
 }
 

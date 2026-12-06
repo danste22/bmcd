@@ -54,6 +54,13 @@ pub const BRIDGE_PORTS: &str = "node1 node2 node3 node4 ge0 ge1";
 /// by hand, and the page says so before offering to replace it.
 pub const MARKER: &str = "# Written by bmcd: the BMC's own address.";
 
+/// The pre-up line Buildroot's ifupdown-scripts package writes. The script
+/// exits 1 only when `/proc/mounts` shows an NFS root on that interface, so
+/// `ifup` skips it. This firmware never selects the NFS client or nfs-utils,
+/// so that condition does not happen and the line is inert. It is ignored
+/// when comparing a file, and it is not written anymore.
+pub const NFS_HOOK_LINE: &str = "pre-up /etc/network/nfs_check";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "mode", rename_all = "lowercase")]
 pub enum AddressDocument {
