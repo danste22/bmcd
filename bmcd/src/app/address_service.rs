@@ -327,26 +327,24 @@ impl AddressService {
         let stock_hook = inner.file != FileOrigin::Bmcd && stock_file_has_nfs_hook(&self.path);
         if inner.file == FileOrigin::Bmcd || stock_hook {
             let switch = load_switch_document(&self.switch_path);
-            let rewritten: std::io::Result<bool> = with_interfaces_lock(|| {
+            let rewritten: std::io::Result<(bool, bool)> = with_interfaces_lock(|| {
                 let wanted = render(&inner.running, &switch);
                 let have = std::fs::read_to_string(&self.path).unwrap_or_default();
+                let had_hook = have.lines().any(|l| l.trim() == NFS_HOOK_LINE);
                 if have == wanted {
-                    return Ok(false);
+                    return Ok((false, had_hook));
                 }
                 write_interfaces(&self.path, &inner.running, &switch)?;
-                Ok(true)
+                Ok((true, had_hook))
             });
             match rewritten {
-                Ok(true) => {
+                Ok((true, had_hook)) => {
                     inner.stamp = modified(&self.path);
                     done.file_rewritten = true;
-                    if stock_hook {
-                        tracing::warn!(
-                            "rewrote {}: dropped {NFS_HOOK_LINE}; the image's stock file still \
-                             had it, and this version does not write that line",
-                            self.path.display()
-                        );
-                    } else {
+                    if had_hook {
+                        tracing::info!("migrated {}: removed {NFS_HOOK_LINE}", self.path.display());
+                    }
+                    if !stock_hook {
                         tracing::warn!(
                             "rewrote {}: an earlier version of this daemon wrote it as the address \
                              alone, without the switch's own boot lines (bond0, VLANs); it now \
@@ -355,7 +353,7 @@ impl AddressService {
                         );
                     }
                 }
-                Ok(false) => {}
+                Ok((false, _)) => {}
                 Err(e) => tracing::error!("could not rewrite {}: {e}", self.path.display()),
             }
         }
