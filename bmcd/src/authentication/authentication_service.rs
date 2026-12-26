@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 use super::{
-    authentication_context::{Actor, AuthenticationContext, PendingAuthorization},
+    authentication_context::{
+        Actor, AuthenticationContext, FactoryGate, LoginName, PendingAuthorization,
+    },
     authentication_errors::{AuthenticationError, SchemedAuthError},
     connection::Connection,
     factory_password::{FactoryPassword, REFUSAL},
@@ -80,6 +82,7 @@ impl<S> AuthenticationService<S> {
 /// `application/problem+json`, like every other refusal on the path form, so
 /// a client that reads one reads this.
 fn factory_password_response<B>(request: &HttpRequest) -> ServiceResponse<EitherBody<B>> {
+    request.extensions_mut().insert(FactoryGate);
     let response = HttpResponse::Forbidden()
         .insert_header((header::CONTENT_TYPE, "application/problem+json"))
         .json(serde_json::json!({
@@ -354,6 +357,9 @@ async fn authentication_request<B>(
             // The parser's own message is not copied onto the wire.
             Err(_) => return bad_login_body(request.request(), LOGIN_BODY_UNPARSED),
         };
+    // The typed name, never the password. The audit middleware reads this
+    // after the handler has run, when the body is gone.
+    request.extensions_mut().insert(LoginName(username.clone()));
 
     // The ban check and the hash lookup are the map. The crypt is not.
     // `_turn` is held until the session is there or the miss is counted.
