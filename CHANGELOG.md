@@ -10,6 +10,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.58.0] — 2026-12-27
+
 ### Added
 
 - **Switch diagnostics and port controls.** The API reports a minute of
