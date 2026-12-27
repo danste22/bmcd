@@ -10,6 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+<<<<<<< HEAD
 ### Fixed
 
 - **A failed login answers 401, not 403.** Wrong credentials on
@@ -18,6 +19,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   popup. A login body that cannot be read or parsed is 400 with a fixed
   text. 403 stays for the factory-password gate and for a cross-site
   refusal. A ban is still 429.
+=======
+### Added
+
+- **Switch diagnostics and port controls.** The API reports a minute of
+  traffic per port and learned MAC addresses by VLAN. Earlier traffic stays
+  visible across link changes and counter resets. Link speeds use
+  the existing switch confirmation window. Failed boot speed overrides are
+  removed from saved settings. LACP errors explain how to supply matching
+  uplink speeds. On supported boards, `second_uplink: active-backup` selects
+  hardware failover with ge0 preferred at startup.
+  Supported boards can also try and confirm rate limits and priorities.
+  Uplink limits below 10 Mbit/s require an explicit API acknowledgement.
+  The API reference explains how rate limiting can trigger pause frames,
+  especially with sustained UDP traffic and a large rate mismatch.
+>>>>>>> excavador/hive
 
 ## [2.57.0] — 2026-12-26
 
