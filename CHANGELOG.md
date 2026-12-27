@@ -10,16 +10,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-<<<<<<< HEAD
-### Fixed
-
-- **A failed login answers 401, not 403.** Wrong credentials on
-  `POST /api/bmc/authenticate` are 401 with `WWW-Authenticate: Bearer`,
-  including from a browser, so the browser does not put up a password
-  popup. A login body that cannot be read or parsed is 400 with a fixed
-  text. 403 stays for the factory-password gate and for a cross-site
-  refusal. A ban is still 429.
-=======
 ### Added
 
 - **Switch diagnostics and port controls.** The API reports a minute of
@@ -33,7 +23,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Uplink limits below 10 Mbit/s require an explicit API acknowledgement.
   The API reference explains how rate limiting can trigger pause frames,
   especially with sustained UDP traffic and a large rate mismatch.
->>>>>>> excavador/hive
+
+### Fixed
+
+- **A failed login answers 401, not 403.** Wrong credentials on
+  `POST /api/bmc/authenticate` are 401 with `WWW-Authenticate: Bearer`,
+  including from a browser, so the browser does not put up a password
+  popup. A login body that cannot be read or parsed is 400 with a fixed
+  text. 403 stays for the factory-password gate and for a cross-site
+  refusal. A ban is still 429.
 
 ## [2.57.0] — 2026-12-26
 
