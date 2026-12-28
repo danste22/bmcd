@@ -18,6 +18,7 @@ use super::encode::decode;
 use super::queue::{record, Queue};
 use super::service::{Change, OtlpService, Timing};
 use super::settings::Paths;
+use crate::app::acme::service::Refusal;
 use openssl::asn1::Asn1Time;
 use openssl::pkey::PKey;
 use openssl::ssl::{SslAcceptor, SslMethod};
@@ -144,22 +145,41 @@ impl Board {
         Paths {
             settings: self.dir.path().join("otlp.json"),
             headers: self.dir.path().join("otlp_headers_key.pem"),
+            kernel_cursor: self.dir.path().join("otlp_kmsg.json"),
         }
     }
 
-    pub fn service(&self) -> OtlpService {
+    pub fn with(&self, timing: Timing) -> OtlpService {
         OtlpService::new(
             self.paths(),
             self.dir.path().join("no-kmsg"),
             self.queue.clone(),
-            Timing {
-                flush: Duration::from_millis(20),
-                backoff_first: Duration::from_millis(20),
-                backoff_max: Duration::from_millis(80),
-                request: Duration::from_secs(5),
-            },
+            timing,
         )
     }
+
+    pub fn service(&self) -> OtlpService {
+        self.with(Timing {
+            flush: Duration::from_millis(20),
+            backoff_first: Duration::from_millis(20),
+            backoff_max: Duration::from_millis(80),
+            request: Duration::from_secs(5),
+            ..Timing::default()
+        })
+    }
+
+    /// Sends nothing by itself while a test runs.
+    pub fn patient_service(&self) -> OtlpService {
+        self.with(Timing {
+            flush: Duration::from_secs(600),
+            ..Timing::default()
+        })
+    }
+}
+
+/// A change that nobody needs to hear of.
+async fn set(service: &OtlpService, change: Change) -> Result<(), Refusal> {
+    service.configure(change, || {}).await
 }
 
 pub fn on(endpoint: &str) -> Change {
@@ -193,7 +213,7 @@ async fn off_runs_nothing_and_on_sends_protobuf() {
 
     let mut change = on(&collector.url);
     change.headers = Some([("Authorization".to_string(), "Bearer s3cret".to_string())].into());
-    service.configure(change).expect("on");
+    set(&service, change).await.expect("on");
     assert_eq!(service.running(), (true, false));
     board.queue.push(record("hello"));
     until("sent", || service.view().status.sent == 1).await;
@@ -220,7 +240,7 @@ async fn off_runs_nothing_and_on_sends_protobuf() {
 
     let mut change = on(&collector.url);
     change.enabled = false;
-    service.configure(change).expect("off");
+    set(&service, change).await.expect("off");
     assert_eq!(service.running(), (false, false));
     assert_eq!(board.queue.footprint(), (0, 0, 0));
 }
@@ -233,7 +253,7 @@ async fn a_busy_or_absent_server_gets_the_batch_again() {
     ]);
     let board = Board::new();
     let service = board.service();
-    service.configure(on(&collector.url)).expect("on");
+    set(&service, on(&collector.url)).await.expect("on");
     board.queue.push(record("kept"));
     let started = std::time::Instant::now();
     until("sent", || service.view().status.sent >= 1).await;
@@ -251,7 +271,7 @@ async fn a_refused_batch_is_dropped_counted_and_reported() {
     let collector = Collector::start(&["400 Bad Request"]);
     let board = Board::new();
     let service = board.service();
-    service.configure(on(&collector.url)).expect("on");
+    set(&service, on(&collector.url)).await.expect("on");
     board.queue.push(record("refused"));
     until("refused", || service.view().status.dropped == 1).await;
     assert_eq!(
@@ -283,7 +303,7 @@ async fn the_test_record_says_what_happened() {
     assert!(service.test().await.is_err(), "no endpoint");
     let mut change = on(&collector.url);
     change.enabled = false;
-    service.configure(change).expect("stored");
+    set(&service, change).await.expect("stored");
 
     let refused = service.test().await.expect("tried");
     assert_eq!((refused.ok, refused.status), (false, Some(401)));
@@ -313,13 +333,19 @@ async fn stored_headers_do_not_follow_to_another_server() {
     let secret = || Some([("x-key".to_string(), "s3cret".to_string())].into());
     let mut first = change("https://logs.example.com/v1/logs");
     first.headers = secret();
-    service.configure(first).expect("stored");
+    set(&service, first).await.expect("stored");
 
     // Another path on the same server, and the default port spelt out.
-    service
-        .configure(change("https://logs.example.com:443/other"))
+    set(&service, change("https://logs.example.com:443/other"))
+        .await
         .expect("stored");
     assert_eq!(service.view().header_names, ["x-key"]);
+
+    // Another CA, on the same server.
+    let mut other_ca = change("https://logs.example.com/other");
+    other_ca.ca_certificate = Some(Some(tls().1));
+    set(&service, other_ca).await.expect("stored");
+    assert!(service.view().header_names.is_empty());
 
     for other in [
         "http://logs.example.com/v1/logs",
@@ -328,8 +354,8 @@ async fn stored_headers_do_not_follow_to_another_server() {
     ] {
         let mut first = change("https://logs.example.com/v1/logs");
         first.headers = secret();
-        service.configure(first).expect("stored");
-        service.configure(change(other)).expect("stored");
+        set(&service, first).await.expect("stored");
+        set(&service, change(other)).await.expect("stored");
         assert!(service.view().header_names.is_empty(), "{other}");
         assert!(!board.paths().headers.exists(), "{other}");
     }
@@ -347,9 +373,9 @@ async fn broken_settings_mean_off_and_a_put_mends_them() {
         view.status.last_error.as_deref(),
         Some("the stored settings cannot be read")
     );
-    assert!(service.configure(on("")).is_err());
-    service
-        .configure(on("http://192.0.2.1/v1/logs"))
+    assert!(set(&service, on("")).await.is_err());
+    set(&service, on("http://192.0.2.1/v1/logs"))
+        .await
         .expect("on");
     assert_eq!(service.view().status.last_error, None);
     // And it is read back at the next start.
@@ -360,16 +386,8 @@ async fn broken_settings_mean_off_and_a_put_mends_them() {
 async fn stopping_sends_what_is_queued() {
     let collector = Collector::start(&[]);
     let board = Board::new();
-    let service = OtlpService::new(
-        board.paths(),
-        board.dir.path().join("no-kmsg"),
-        board.queue.clone(),
-        Timing {
-            flush: Duration::from_secs(600),
-            ..Timing::default()
-        },
-    );
-    service.configure(on(&collector.url)).expect("on");
+    let service = board.patient_service();
+    set(&service, on(&collector.url)).await.expect("on");
     board.queue.push(record("last words"));
     service.shutdown().await;
     assert_eq!(
@@ -379,18 +397,155 @@ async fn stopping_sends_what_is_queued() {
     assert_eq!(service.running(), (false, false));
 }
 
-#[tokio::test]
-async fn stopping_does_not_wait_for_a_server_that_is_gone() {
-    // Accepts and never answers.
+/// Takes connections and never answers.
+fn silent() -> (TcpListener, String) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
     let url = format!("http://{}/", listener.local_addr().expect("address"));
+    (listener, url)
+}
+
+/// What the daemon may add to its stop: the last flush and some room for a
+/// busy test machine.
+const STOPPED_WITHIN: Duration = Duration::from_millis(900);
+
+#[tokio::test]
+async fn stopping_is_quick_with_a_request_and_a_test_waiting() {
+    let (_listener, url) = silent();
     let board = Board::new();
-    let service = board.service();
-    service.configure(on(&url)).expect("on");
+    let service = Arc::new(board.service());
+    set(&service, on(&url)).await.expect("on");
     board.queue.push(record("x"));
+    let test = tokio::spawn({
+        let service = service.clone();
+        async move { service.test().await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // One test at a time, and it does not wait for the export in flight.
+    let second = service.test().await.expect_err("busy");
+    assert_eq!(
+        second,
+        Refusal::Conflict("a test is already running".to_string())
+    );
+
     let started = std::time::Instant::now();
     service.shutdown().await;
-    assert!(started.elapsed() < Duration::from_secs(4));
+    let outcome = test.await.expect("joined").expect("tried");
+    assert!(
+        started.elapsed() < STOPPED_WITHIN,
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(outcome.error, Some("the daemon is stopping"));
+}
+
+/// The servers wait for their requests before the service is told to stop, so
+/// a waiting test ends on the signal itself. A signal of its own here, which
+/// the other tests do not listen for.
+#[tokio::test]
+async fn a_waiting_test_ends_on_the_stop_signal() {
+    let (_listener, url) = silent();
+    let board = Board::new();
+    let service = board.with(Timing {
+        stop_signals: &[nix::libc::SIGUSR2],
+        ..Timing::default()
+    });
+    let mut change = on(&url);
+    change.enabled = false;
+    set(&service, change).await.expect("stored");
+    let started = std::time::Instant::now();
+    let (outcome, ()) = tokio::join!(service.test(), async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        nix::sys::signal::raise(nix::sys::signal::Signal::SIGUSR2).expect("raise");
+    });
+    assert_eq!(
+        outcome.expect("tried").error,
+        Some("the daemon is stopping")
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+/// The runtime waits for its blocking pool when it is dropped, so a lookup
+/// that hangs must not be on it.
+#[test]
+fn stopping_does_not_wait_for_a_name_lookup() {
+    fn hangs(_: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+        std::thread::sleep(Duration::from_secs(30));
+        Ok(Vec::new())
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let board = Board::new();
+    let started = runtime.block_on(async {
+        let service = board.with(Timing {
+            flush: Duration::from_millis(20),
+            lookup: hangs,
+            ..Timing::default()
+        });
+        set(&service, on("http://logs.example.com/v1/logs"))
+            .await
+            .expect("on");
+        board.queue.push(record("x"));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let started = std::time::Instant::now();
+        service.shutdown().await;
+        started
+    });
+    drop(runtime);
+    assert!(
+        started.elapsed() < STOPPED_WITHIN,
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// A PUT that leaves a server that does not answer waits for it only shortly.
+#[tokio::test]
+async fn leaving_a_silent_server_is_bounded() {
+    let (_listener, url) = silent();
+    let board = Board::new();
+    let service = board.patient_service();
+    set(&service, on(&url)).await.expect("on");
+    board.queue.push(record("x"));
+    let mut off = on(&url);
+    off.enabled = false;
+    let mut announced = false;
+    let started = std::time::Instant::now();
+    service
+        .configure(off, || announced = true)
+        .await
+        .expect("off");
+    assert!(announced);
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(service.running(), (false, false));
+}
+
+/// Kernel records that were sent are not sent again by the next daemon, unless
+/// the board was restarted.
+#[tokio::test]
+async fn the_sent_kernel_sequence_is_kept_for_the_next_start() {
+    use super::kmsg::Line;
+    let collector = Collector::start(&[]);
+    let board = Board::new();
+    let service = board.service();
+    set(&service, on(&collector.url)).await.expect("on");
+    let line = super::kmsg::parse(b"6,41,1,-;m").map(Line::into_record);
+    board.queue.push(line.expect("a record"));
+    until("sent", || service.view().status.sent == 1).await;
+
+    let cursor = board.paths().kernel_cursor;
+    let stored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&cursor).expect("cursor")).expect("json");
+    assert_eq!(stored["next"], 42);
+    assert_eq!(stored["boot_id"], crate::utils::get_boot_id().unwrap());
+    assert_eq!(board.service().kernel_next(), 42);
+
+    for broken in [r#"{"boot_id":"another","next":42}"#, "{"] {
+        std::fs::write(&cursor, broken).expect("write");
+        assert_eq!(board.service().kernel_next(), 0, "{broken}");
+    }
 }
 
 /// A self-signed certificate for 127.0.0.1.
@@ -438,7 +593,7 @@ async fn tls_is_checked_against_the_given_ca() {
     let service = board.service();
     let mut change = on(&collector.url);
     change.enabled = false;
-    service.configure(change).expect("stored");
+    set(&service, change).await.expect("stored");
     let refused = service.test().await.expect("tried");
     assert_eq!((refused.ok, refused.status), (false, None));
     assert!(collector.requests().is_empty());
@@ -446,6 +601,6 @@ async fn tls_is_checked_against_the_given_ca() {
     let mut change = on(&collector.url);
     change.enabled = false;
     change.ca_certificate = Some(Some(ca));
-    service.configure(change).expect("stored");
+    set(&service, change).await.expect("stored");
     assert!(service.test().await.expect("tried").ok);
 }

@@ -20,6 +20,7 @@
 //! else.
 
 use crate::app::acme::{read_json, remove_secret, write_json};
+use crate::utils::write_durably_with_mode;
 use openssl::x509::X509;
 use reqwest::header::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -138,13 +139,23 @@ struct Document {
 struct HeaderDocument {
     version: u32,
     origin: String,
+    /// SHA-256 of `ca_certificate`, or empty without one.
+    ca: String,
     headers: BTreeMap<String, String>,
+}
+
+/// What a stored secret is bound to besides the server.
+fn ca_digest(ca: Option<&str>) -> String {
+    ca.map(|pem| hex::encode(openssl::sha::sha256(pem.as_bytes())))
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Clone)]
 pub struct Paths {
     pub settings: PathBuf,
     pub headers: PathBuf,
+    /// Not settings: how far the kernel's messages were sent, on tmpfs.
+    pub kernel_cursor: PathBuf,
 }
 
 impl Default for Paths {
@@ -152,6 +163,7 @@ impl Default for Paths {
         Paths {
             settings: "/etc/bmcd/otlp.json".into(),
             headers: "/etc/ssl/certs/bmcd_otlp_headers_key.pem".into(),
+            kernel_cursor: "/run/bmcd/otlp_kmsg.json".into(),
         }
     }
 }
@@ -183,16 +195,38 @@ pub fn load(paths: &Paths) -> Result<Option<Config>, String> {
         if stored.version != VERSION {
             return Err(damaged());
         }
-        if endpoint.is_some_and(|url| origin(&url) == stored.origin) {
+        if endpoint.is_some_and(|url| origin(&url) == stored.origin)
+            && ca_digest(settings.ca_certificate.as_deref()) == stored.ca
+        {
             headers = Headers::parse(stored.headers).map_err(|_| damaged())?;
         } else {
-            tracing::warn!("the stored headers are for another server and are not used");
+            tracing::warn!("the stored headers are for another server or CA and are not used");
         }
     }
     Ok(Some(Config { settings, headers }))
 }
 
+/// Both files, or neither: when the settings cannot be written, the headers
+/// file is put back as it was.
 pub fn save(paths: &Paths, config: &Config) -> Result<(), String> {
+    let before = match std::fs::read(&paths.headers) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("cannot read {}: {e}", paths.headers.display())),
+    };
+    write_both(paths, config).inspect_err(|_| {
+        let restored = match &before {
+            Some(bytes) => write_durably_with_mode(&paths.headers, bytes, Some(0o600))
+                .map_err(|e| e.to_string()),
+            None => remove_secret(&paths.headers),
+        };
+        if let Err(e) = restored {
+            tracing::error!("the stored headers could not be put back: {e}");
+        }
+    })
+}
+
+fn write_both(paths: &Paths, config: &Config) -> Result<(), String> {
     // The headers first: should the power go between the two, they name the
     // new server and are not sent to the old one.
     if config.headers.is_empty() {
@@ -202,6 +236,7 @@ pub fn save(paths: &Paths, config: &Config) -> Result<(), String> {
         let document = HeaderDocument {
             version: VERSION,
             origin: origin(&url),
+            ca: ca_digest(config.settings.ca_certificate.as_deref()),
             headers: config.headers.0.clone(),
         };
         write_json(&paths.headers, &document, 0o600)?;
@@ -255,6 +290,7 @@ mod tests {
         Paths {
             settings: dir.join("otlp.json"),
             headers: dir.join("otlp_headers_key.pem"),
+            kernel_cursor: dir.join("otlp_kmsg.json"),
         }
     }
 
@@ -302,6 +338,40 @@ mod tests {
         std::fs::write(&paths.settings, other.to_string()).expect("write");
         let loaded = load(&paths).expect("loads").expect("set");
         assert!(loaded.headers.is_empty());
+    }
+
+    #[test]
+    fn headers_are_not_used_with_another_ca() {
+        let dir = tempfile::tempdir().expect("dir");
+        let paths = paths(dir.path());
+        save(&paths, &config("https://logs.example.com/v1/logs")).expect("save");
+        let stored = std::fs::read_to_string(&paths.headers).expect("headers");
+        let mut stored: serde_json::Value = serde_json::from_str(&stored).expect("json");
+        stored["ca"] = ca_digest(Some("another")).into();
+        std::fs::write(&paths.headers, stored.to_string()).expect("write");
+        let loaded = load(&paths).expect("loads").expect("set");
+        assert!(loaded.headers.is_empty());
+    }
+
+    #[test]
+    fn a_failed_write_of_the_settings_puts_the_headers_back() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut paths = paths(dir.path());
+        save(&paths, &config("https://logs.example.com/v1/logs")).expect("save");
+        let before = std::fs::read(&paths.headers).expect("headers");
+        // A directory with something in it cannot be replaced by a file.
+        paths.settings = dir.path().join("taken");
+        std::fs::create_dir_all(paths.settings.join("x")).expect("dir");
+
+        let mut other = config("https://other.example.com/v1/logs");
+        assert!(save(&paths, &other).is_err());
+        assert_eq!(std::fs::read(&paths.headers).expect("headers"), before);
+        other.headers = Headers::default();
+        assert!(save(&paths, &other).is_err());
+        assert_eq!(std::fs::read(&paths.headers).expect("headers"), before);
+        std::fs::remove_file(&paths.headers).expect("remove");
+        assert!(save(&paths, &config("https://logs.example.com/")).is_err());
+        assert!(!paths.headers.exists());
     }
 
     #[test]

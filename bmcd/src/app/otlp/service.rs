@@ -16,26 +16,36 @@
 //! `/dev/kmsg` is not open and the queue holds nothing.
 
 use super::encode::{self, Resource};
-use super::exporter::{backoff, Failure, Sender, TIMEOUT};
+use super::exporter::{backoff, system_lookup, Failure, Lookup, Sender, TIMEOUT};
 use super::kmsg;
 use super::layer::quietly;
 use super::queue::{self, monotonic_ns, wall_offset_ns, Queue, Record, Source, Value};
 use super::settings::{self, load, origin, parse_ca, parse_endpoint, save, Config, Headers, Paths};
 use crate::app::acme::service::Refusal;
+use crate::app::acme::{read_json, write_json};
 use bytes::Bytes;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::Poll;
 use std::time::Duration;
 use tokio::runtime::Handle;
+use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
-/// How long the last send may take when the daemon stops.
-const LAST_FLUSH: Duration = Duration::from_secs(2);
+/// How long the last send may take when the daemon stops. The init script
+/// starts the new daemon one second after it asked this one to stop, and this
+/// one still holds the hardware.
+const LAST_FLUSH: Duration = Duration::from_millis(400);
+/// How long the server that is being left gets for what is queued, the audit
+/// line of the change first.
+const FAREWELL: Duration = Duration::from_secs(2);
 
+/// The waits, and what the tests put in place of the system.
 #[derive(Debug, Clone, Copy)]
 pub struct Timing {
     /// The longest that a record waits for a batch to fill.
@@ -43,6 +53,9 @@ pub struct Timing {
     pub backoff_first: Duration,
     pub backoff_max: Duration,
     pub request: Duration,
+    pub lookup: Lookup,
+    /// The signals that stop the daemon.
+    pub stop_signals: &'static [i32],
 }
 
 impl Default for Timing {
@@ -52,8 +65,17 @@ impl Default for Timing {
             backoff_first: Duration::from_secs(5),
             backoff_max: Duration::from_secs(300),
             request: TIMEOUT,
+            lookup: system_lookup,
+            stop_signals: &[nix::libc::SIGTERM, nix::libc::SIGINT, nix::libc::SIGQUIT],
         }
     }
+}
+
+/// How far the kernel's messages of one boot were sent.
+#[derive(Serialize, Deserialize)]
+struct Cursor {
+    boot_id: String,
+    next: u64,
 }
 
 /// What a PUT asks for. A field that is absent keeps what is stored. No
@@ -106,9 +128,12 @@ struct Counters {
 struct Shared {
     queue: Arc<Queue>,
     counters: Mutex<Counters>,
-    /// One request at a time.
-    sending: tokio::sync::Mutex<()>,
+    /// One above the last kernel record read.
     kernel_next: AtomicU64,
+    /// One above the last kernel record sent, also kept in `cursor`.
+    kernel_sent: AtomicU64,
+    cursor: PathBuf,
+    boot_id: Option<String>,
     timing: Timing,
 }
 
@@ -117,11 +142,32 @@ impl Shared {
         self.counters.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn succeeded(&self, records: usize) {
+    fn succeeded(&self, batch: &[Record]) {
         let mut counters = self.counters();
-        counters.sent += records as u64;
+        counters.sent += batch.len() as u64;
         counters.last_success = Some(chrono::Utc::now().timestamp());
         counters.last_error = None;
+        drop(counters);
+        self.remember(batch);
+    }
+
+    /// Keeps how far the kernel's messages were sent, so that a restart of
+    /// the daemon does not send them again.
+    fn remember(&self, batch: &[Record]) {
+        let Some(last) = batch.iter().filter_map(kmsg::sequence_of).max() else {
+            return;
+        };
+        let next = last + 1;
+        if self.kernel_sent.fetch_max(next, Ordering::Relaxed) >= next {
+            return;
+        }
+        let Some(boot_id) = self.boot_id.clone() else {
+            return;
+        };
+        // Without it the next start only sends the buffer again.
+        if let Err(e) = write_json(&self.cursor, &Cursor { boot_id, next }, 0o644) {
+            tracing::debug!("{e}");
+        }
     }
 }
 
@@ -159,6 +205,11 @@ pub struct OtlpService {
     runtime: Handle,
     shared: Arc<Shared>,
     state: Mutex<State>,
+    /// One change at a time. Nothing that logs waits for it.
+    changing: tokio::sync::Mutex<()>,
+    /// One test at a time.
+    testing: tokio::sync::Mutex<()>,
+    stopping: watch::Sender<bool>,
 }
 
 /// The name and version of what the records of `source` come from.
@@ -216,10 +267,7 @@ async fn export(shared: Arc<Shared>, sender: Arc<Sender>, mut stop: watch::Recei
         }
         let body = body(&batch, os_version.as_deref());
         let sent = tokio::select! {
-            sent = async {
-                let _one = shared.sending.lock().await;
-                sender.post(body).await
-            } => sent,
+            sent = sender.post(body) => sent,
             _ = stop.changed() => {
                 queue.requeue(batch);
                 return;
@@ -231,7 +279,7 @@ async fn export(shared: Arc<Shared>, sender: Arc<Sender>, mut stop: watch::Recei
                     tracing::info!("log export works again");
                 }
                 failures = 0;
-                shared.succeeded(batch.len());
+                shared.succeeded(&batch);
                 queue.report_drops();
                 wait = (!more).then_some(timing.flush);
             }
@@ -257,23 +305,35 @@ async fn export(shared: Arc<Shared>, sender: Arc<Sender>, mut stop: watch::Recei
     }
 }
 
-/// Sends what is queued, for as long as it goes well.
-async fn flush(shared: &Shared, sender: &Sender) {
+/// Sends what is queued, the audit lines first, for as long as it goes well
+/// and until `deadline`. What was not sent stays queued.
+async fn flush(shared: &Shared, sender: &Sender, deadline: Instant) {
     let os_version = crate::app::bmc_info::firmware_version().await;
+    let mut batch = shared.queue.take_audit();
     loop {
-        let (batch, _) = shared.queue.take_batch();
+        if batch.is_empty() {
+            batch = shared.queue.take_batch().0;
+        }
         if batch.is_empty() {
             return;
         }
-        let _one = shared.sending.lock().await;
-        if sender
-            .post(body(&batch, os_version.as_deref()))
-            .await
-            .is_err()
-        {
+        let post = sender.post(body(&batch, os_version.as_deref()));
+        if !matches!(tokio::time::timeout_at(deadline, post).await, Ok(Ok(_))) {
+            shared.queue.requeue(batch);
             return;
         }
-        shared.succeeded(batch.len());
+        shared.succeeded(&batch);
+        batch = Vec::new();
+    }
+}
+
+/// Makes what runs match the settings when it goes out of scope, so that a
+/// change that fails or is abandoned half way leaves the export running.
+struct Reapply<'a>(&'a OtlpService);
+
+impl Drop for Reapply<'_> {
+    fn drop(&mut self) {
+        self.0.apply(&mut self.0.state());
     }
 }
 
@@ -299,18 +359,30 @@ impl OtlpService {
                 state.broken = Some("the stored settings cannot be read");
             }
         }
+        let boot_id = crate::utils::get_boot_id();
+        // Missing or damaged: from the start of the kernel's buffer.
+        let next = read_json::<Cursor>(&paths.kernel_cursor)
+            .ok()
+            .flatten()
+            .filter(|cursor| Some(&cursor.boot_id) == boot_id.as_ref())
+            .map_or(0, |cursor| cursor.next);
         let service = OtlpService {
-            paths,
-            kmsg,
-            runtime: Handle::current(),
             shared: Arc::new(Shared {
                 queue,
                 counters: Mutex::default(),
-                sending: tokio::sync::Mutex::default(),
-                kernel_next: AtomicU64::new(0),
+                kernel_next: AtomicU64::new(next),
+                kernel_sent: AtomicU64::new(next),
+                cursor: paths.kernel_cursor.clone(),
+                boot_id,
                 timing,
             }),
+            paths,
+            kmsg,
+            runtime: Handle::current(),
             state: Mutex::new(state),
+            changing: tokio::sync::Mutex::default(),
+            testing: tokio::sync::Mutex::default(),
+            stopping: watch::Sender::new(false),
         };
         service.apply(&mut service.state());
         service
@@ -326,7 +398,7 @@ impl OtlpService {
             running.stop();
         }
         let sender = if state.config.settings.enabled {
-            Sender::new(&state.config, self.shared.timing.request)
+            self.sender(&state.config)
                 .map_err(|e| {
                     tracing::warn!("log export stays off: {e}");
                     state.broken = Some(e);
@@ -399,9 +471,79 @@ impl OtlpService {
             .map(str::to_string)
     }
 
+    fn sender(&self, config: &Config) -> Result<Sender, &'static str> {
+        let timing = self.shared.timing;
+        Sender::new(config, timing.request, timing.lookup)
+    }
+
+    /// Returns when the daemon is being stopped. The servers wait for their
+    /// requests before `shutdown` is called, so a request that waits for the
+    /// network listens for the signal itself.
+    async fn stopped(&self) {
+        let mut stopping = self.stopping.subscribe();
+        let mut signals: Vec<_> = self
+            .shared
+            .timing
+            .stop_signals
+            .iter()
+            .filter_map(|&number| signal(SignalKind::from_raw(number)).ok())
+            .collect();
+        let signalled = std::future::poll_fn(|cx| {
+            if signals.iter_mut().any(|s| s.poll_recv(cx).is_ready()) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        });
+        tokio::select! {
+            _ = stopping.wait_for(|&stopping| stopping) => {}
+            _ = signalled => {}
+        }
+    }
+
+    /// Stops the export and gives the server that is being left a short time
+    /// for what is queued.
+    async fn farewell(&self) {
+        let Some(running) = self.state().running.take() else {
+            return;
+        };
+        let sender = running.sender.clone();
+        let exporter = running.stop();
+        let flush = quietly(async {
+            // Its batch is back in the queue once it has ended.
+            let _ = exporter.await;
+            flush(&self.shared, &sender, Instant::now() + FAREWELL).await;
+        });
+        tokio::select! {
+            _ = flush => {}
+            _ = self.stopped() => {}
+        }
+    }
+
     /// Checks and stores the settings, then applies them.
-    pub fn configure(&self, change: Change) -> Result<(), Refusal> {
+    ///
+    /// When export is about to be switched off or sent elsewhere, `announce`
+    /// is called first and the server being left gets what it logs.
+    pub async fn configure(&self, change: Change, announce: impl FnOnce()) -> Result<(), Refusal> {
+        let _one = self.changing.lock().await;
+        let (config, leaving) = self.check(change)?;
+        let _reapply = Reapply(self);
+        if leaving {
+            announce();
+            self.farewell().await;
+        }
+        save(&self.paths, &config).map_err(Refusal::Failed)?;
         let mut state = self.state();
+        state.config = config;
+        state.broken = None;
+        self.shared.counters().last_error = None;
+        Ok(())
+    }
+
+    /// What a change would store, and whether it leaves a server that records
+    /// are going to.
+    fn check(&self, change: Change) -> Result<(Config, bool), Refusal> {
+        let state = self.state();
         let old = &state.config;
         let mut settings: settings::Settings = old.settings.clone();
         settings.enabled = change.enabled;
@@ -429,10 +571,12 @@ impl OtlpService {
             ));
         }
         let server = |url: &str| parse_endpoint(url).ok().map(|u| origin(&u));
-        let same_server = server(&old.settings.endpoint) == server(&settings.endpoint);
+        let same_server = server(&old.settings.endpoint) == server(&settings.endpoint)
+            && old.settings.ca_certificate == settings.ca_certificate;
         let headers = match change.headers {
             Some(given) => Headers::parse(given).map_err(Refusal::Invalid)?,
-            // A stored secret is never sent to a server it was not given for.
+            // A stored secret is never sent to a server it was not given for,
+            // or to one that another CA vouches for.
             None if same_server => old.headers.clone(),
             None => Headers::default(),
         };
@@ -444,24 +588,27 @@ impl OtlpService {
         let config = Config { settings, headers };
         // Refused now rather than found when the daemon next starts.
         if config.settings.enabled {
-            Sender::new(&config, self.shared.timing.request)
+            self.sender(&config)
                 .map_err(|e| Refusal::Invalid(e.to_string()))?;
         }
-        save(&self.paths, &config).map_err(Refusal::Failed)?;
-        state.config = config;
-        state.broken = None;
-        self.shared.counters().last_error = None;
-        self.apply(&mut state);
-        Ok(())
+        let leaving = state.running.is_some()
+            && (!config.settings.enabled || config.settings.endpoint != old.settings.endpoint);
+        Ok((config, leaving))
     }
 
-    /// Sends one record now, past the queue, with the stored settings.
+    /// Sends one record now, past the queue and beside the export, with the
+    /// stored settings.
     pub async fn test(&self) -> Result<TestOutcome, Refusal> {
+        let _one = self
+            .testing
+            .try_lock()
+            .map_err(|_| Refusal::Conflict("a test is already running".to_string()))?;
         let config = self.state().config.clone();
         if config.settings.endpoint.is_empty() {
             return Err(Refusal::Conflict("no endpoint is set".to_string()));
         }
-        let sender = Sender::new(&config, self.shared.timing.request)
+        let sender = self
+            .sender(&config)
             .map_err(|e| Refusal::Conflict(e.to_string()))?;
         let record = Record {
             source: Source::Daemon,
@@ -472,13 +619,23 @@ impl OtlpService {
             attributes: vec![("otlp.test".into(), Value::Bool(true))],
             drop_report: 0,
         };
-        let os_version = crate::app::bmc_info::firmware_version().await;
-        let body = body(&[record], os_version.as_deref());
-        let sent = quietly(async {
-            let _one = self.shared.sending.lock().await;
-            sender.post(body).await
-        })
-        .await;
+        let send = tokio::time::timeout(
+            self.shared.timing.request,
+            quietly(async {
+                let os_version = crate::app::bmc_info::firmware_version().await;
+                sender.post(body(&[record], os_version.as_deref())).await
+            }),
+        );
+        let gave_up = |text| Failure {
+            status: None,
+            text,
+            retry: false,
+            retry_after: None,
+        };
+        let sent = tokio::select! {
+            sent = send => sent.unwrap_or_else(|_| Err(gave_up("the server did not answer in time"))),
+            _ = self.stopped() => Err(gave_up("the daemon is stopping")),
+        };
         Ok(match sent {
             Ok(status) => TestOutcome {
                 ok: true,
@@ -495,22 +652,29 @@ impl OtlpService {
 
     /// Stops, after one last send of what is queued.
     pub async fn shutdown(&self) {
+        self.stopping.send_replace(true);
+        let deadline = Instant::now() + LAST_FLUSH;
         let running = self.state().running.take();
         let Some(running) = running else {
             return;
         };
         let sender = running.sender.clone();
         let exporter = running.stop();
-        let _ = tokio::time::timeout(
-            LAST_FLUSH,
+        let _ = tokio::time::timeout_at(
+            deadline,
             quietly(async {
                 // Its batch is back in the queue once it has ended.
                 let _ = exporter.await;
-                flush(&self.shared, &sender).await;
+                flush(&self.shared, &sender, deadline).await;
             }),
         )
         .await;
         self.shared.queue.disable();
+    }
+
+    #[cfg(test)]
+    pub fn kernel_next(&self) -> u64 {
+        self.shared.kernel_next.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]

@@ -124,6 +124,16 @@ impl Line {
     }
 }
 
+/// The sequence number of a kernel record.
+pub fn sequence_of(record: &Record) -> Option<u64> {
+    match record.attributes.first() {
+        Some((key, Value::Int(n))) if record.source == Source::Kernel && key == "kmsg.sequence" => {
+            u64::try_from(*n).ok()
+        }
+        _ => None,
+    }
+}
+
 pub fn open(path: &Path) -> std::io::Result<File> {
     File::options()
         .read(true)
@@ -144,6 +154,12 @@ pub async fn read(file: File, queue: &Queue, next: &AtomicU64) -> std::io::Resul
     let mut expected = None;
     let mut since_yield = 0;
     loop {
+        // The kernel keeps its own ring of records, so there is no hurry:
+        // nothing is read that the queue has no comfortable room for. What
+        // the kernel overwrites meanwhile shows as a gap and is counted.
+        while queue.is_crowded() {
+            queue.room.notified().await;
+        }
         source.readable().await?;
         let length = match source.try_read(&mut buffer) {
             Ok(0) => return Ok(()),
@@ -233,6 +249,44 @@ mod tests {
             assert_eq!(parse(bad), None, "{bad:?}");
         }
         assert_eq!(unescape(b"a\\x"), "a\\x");
+    }
+
+    /// A buffer far larger than the queue is read through without a loss, at
+    /// the pace at which the queue is emptied.
+    #[tokio::test]
+    async fn the_reader_waits_for_room_and_drops_nothing() {
+        use crate::app::otlp::queue::MAX_RECORDS;
+        const COUNT: u64 = 3000;
+        let queue = std::sync::Arc::new(Queue::default());
+        queue.enable();
+        let (to, from) = UnixDatagram::pair().expect("sockets");
+        from.set_nonblocking(true).expect("nonblocking");
+        std::thread::spawn(move || {
+            for sequence in 0..COUNT {
+                to.send(format!("6,{sequence},1,-;m{sequence}").as_bytes())
+                    .expect("send");
+            }
+            to.send(b"").expect("end");
+        });
+        let reader = tokio::spawn({
+            let queue = queue.clone();
+            async move {
+                let file = File::from(std::os::fd::OwnedFd::from(from));
+                read(file, &queue, &AtomicU64::new(0)).await
+            }
+        });
+        // The consumer starts late, as a slow server would.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(queue.len(), MAX_RECORDS / 2 + 1);
+        let mut got = Vec::new();
+        while got.len() < COUNT as usize {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            assert!(queue.len() <= MAX_RECORDS / 2 + 1);
+            got.extend(queue.take_batch().0.into_iter().map(|r| r.body));
+        }
+        reader.await.expect("joined").expect("read");
+        assert!(got.iter().enumerate().all(|(i, m)| *m == format!("m{i}")));
+        assert_eq!(queue.dropped(), 0);
     }
 
     /// A datagram socket gives one record per read, as `/dev/kmsg` does.

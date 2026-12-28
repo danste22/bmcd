@@ -1226,8 +1226,12 @@ fn access_paths() -> Vec<(String, Value)> {
                                     binary protobuf. Off until `enabled`. A field that is left out \
                                     keeps what is stored. Applies at once. Records wait in a bounded \
                                     queue in memory (1000 records, 512 KB): when it is full the \
-                                    oldest go and are counted. After the daemon restarts, what is \
-                                    still in the kernel's buffer is sent again.",
+                                    oldest go and are counted, audit lines last. Kernel messages \
+                                    already sent are not sent again when the daemon restarts. When \
+                                    export is switched off or sent elsewhere, the old server is \
+                                    first given the audit line of the change, for at most 2 s. \
+                                    Secrets belong in `headers`: `endpoint`, with its path and \
+                                    query, is returned by GET and is part of a settings backup.",
                     "requestBody": { "required": true, "content": { "application/json": { "schema": json!({
                         "type": "object",
                         "required": ["enabled"],
@@ -1235,12 +1239,12 @@ fn access_paths() -> Vec<(String, Value)> {
                         "properties": {
                             "enabled": { "type": "boolean" },
                             "endpoint": { "type": "string",
-                                "description": "The full URL, http or https, with the path, for example `http://collector.example.com:4318/v1/logs`, or `http://logs.example.com:9428/insert/opentelemetry/v1/logs` for VictoriaLogs. No user name or password; redirects are not followed." },
+                                "description": "The full URL, http or https, with the path, for example `http://collector.example.com:4318/v1/logs`, or `http://logs.example.com:9428/insert/opentelemetry/v1/logs` for VictoriaLogs. No user name or password; redirects are not followed. Not for secrets: GET returns it and a settings backup holds it." },
                             "ca_certificate": { "type": ["string", "null"],
                                 "description": "PEM. The only roots the server's certificate is checked against; without it, the board's own. null removes it." },
                             "headers": { "type": "object", "maxProperties": 8,
                                 "additionalProperties": { "type": "string" },
-                                "description": "Sent with every request, for example `Authorization`. The values are secrets: never returned or logged, and not in a backup. Replaces all of them. Left out keeps them, unless the scheme, host or port of `endpoint` changes: then they are removed." },
+                                "description": "Sent with every request, for example `Authorization`. The values are secrets: never returned or logged, and not in a backup. Replaces all of them. Left out keeps them, unless the scheme, host or port of `endpoint`, or `ca_certificate`, changes: then they are removed." },
                             "include_kernel": { "type": "boolean",
                                 "description": "Send the kernel's messages too. True at first." }
                         }
@@ -1260,7 +1264,8 @@ fn access_paths() -> Vec<(String, Value)> {
                     "summary": "Send one test record now",
                     "operationId": "testOtlp",
                     "description": "Uses the stored settings, also while export is off, and waits for \
-                                    the answer. 409 when no endpoint is set.",
+                                    the answer, at most 10 s. 409 when no endpoint is set, or \
+                                    while another test is running.",
                     "responses": {
                         "200": { "description": "What happened.",
                                  "content": { "application/json": { "schema": component_ref("OtlpTest") } } },

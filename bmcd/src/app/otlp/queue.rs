@@ -57,6 +57,16 @@ pub struct Record {
 }
 
 impl Record {
+    /// An audit line. Its target is the first attribute, which `fit` keeps
+    /// the longest and no field of an event can precede.
+    pub fn is_audit(&self) -> bool {
+        self.source == Source::Daemon
+            && matches!(
+                self.attributes.first(),
+                Some((key, Value::Str(target))) if key == "target" && target == "audit"
+            )
+    }
+
     /// Roughly the memory that the record holds.
     pub fn size(&self) -> usize {
         let attributes: usize = self
@@ -133,9 +143,12 @@ impl Inner {
         }
     }
 
+    /// The oldest goes, and an audit line only when nothing else is left:
+    /// lines that a stranger can cause must not push out the audit.
     fn trim(&mut self) {
         while self.records.len() > MAX_RECORDS || self.bytes > MAX_BYTES {
-            let Some(oldest) = self.records.pop_front() else {
+            let victim = self.records.iter().position(|r| !r.is_audit());
+            let Some(oldest) = self.records.remove(victim.unwrap_or(0)) else {
                 break;
             };
             self.bytes -= oldest.size();
@@ -151,6 +164,8 @@ pub struct Queue {
     inner: Mutex<Inner>,
     /// A full batch is waiting.
     pub batch_ready: Notify,
+    /// Records were taken out.
+    pub room: Notify,
 }
 
 /// The queue that the daemon's log layer writes to.
@@ -180,6 +195,14 @@ impl Queue {
         inner.records = VecDeque::new();
         inner.bytes = 0;
         inner.unreported = 0;
+        drop(inner);
+        self.room.notify_one();
+    }
+
+    /// More than half of a limit is used. A source that can wait, waits.
+    pub fn is_crowded(&self) -> bool {
+        let inner = self.inner();
+        inner.records.len() > MAX_RECORDS / 2 || inner.bytes > MAX_BYTES / 2
     }
 
     pub fn push(&self, mut record: Record) {
@@ -194,7 +217,7 @@ impl Queue {
         inner.bytes += record.size();
         inner.records.push_back(record);
         inner.trim();
-        let full = inner.records.len() >= BATCH_RECORDS;
+        let full = inner.records.len() >= BATCH_RECORDS || inner.bytes >= BATCH_BYTES;
         drop(inner);
         if full {
             self.batch_ready.notify_one();
@@ -219,7 +242,29 @@ impl Queue {
         }
         inner.bytes -= bytes;
         let more = !inner.records.is_empty();
+        drop(inner);
+        self.room.notify_one();
         (batch, more)
+    }
+
+    /// The oldest audit lines, up to one batch: what is sent first when there
+    /// is time for little.
+    pub fn take_audit(&self) -> Vec<Record> {
+        let mut inner = self.inner();
+        let mut audit = Vec::new();
+        let mut bytes = 0;
+        let mut i = 0;
+        while i < inner.records.len() && audit.len() < BATCH_RECORDS {
+            let record = &inner.records[i];
+            if record.is_audit() && bytes + record.size() <= BATCH_BYTES {
+                bytes += record.size();
+                audit.extend(inner.records.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        inner.bytes -= bytes;
+        audit
     }
 
     /// Puts back a batch that could not be sent, as the oldest records.
@@ -357,6 +402,32 @@ mod tests {
             .collect();
         big.fit(MAX_RECORD);
         assert!(big.size() <= MAX_RECORD);
+    }
+
+    fn audit(body: &str) -> Record {
+        let mut audit = record(body);
+        audit.attributes = vec![("target".into(), Value::Str("audit".into()))];
+        audit
+    }
+
+    #[test]
+    fn audit_lines_are_the_last_to_go() {
+        let queue = on();
+        queue.push(audit("first"));
+        for i in 0..MAX_RECORDS * 2 {
+            queue.push(record(&i.to_string()));
+        }
+        queue.push(audit("second"));
+        assert_eq!(queue.len(), MAX_RECORDS);
+        let taken: Vec<_> = queue.take_audit().into_iter().map(|r| r.body).collect();
+        assert_eq!(taken, ["first", "second"]);
+
+        for i in 0..MAX_RECORDS + 1 {
+            queue.push(audit(&i.to_string()));
+        }
+        let (batch, _) = queue.take_batch();
+        assert!(batch.iter().all(Record::is_audit));
+        assert_eq!(batch[0].body, "1", "among audit lines the oldest goes");
     }
 
     #[test]

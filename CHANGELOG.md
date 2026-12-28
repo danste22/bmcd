@@ -23,9 +23,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     `Authorization`. The board never shows the header values again, and a
     settings backup leaves them out.
   - Records wait in a small queue in memory. When the server is away for long,
-    the oldest are dropped and counted.
-  - After the daemon restarts, the kernel messages still in the kernel's buffer
-    are sent again.
+    the oldest are dropped and counted; audit lines are dropped last.
+  - Put secrets in the headers, not in the URL: the URL is shown and is part of
+    a settings backup.
 
   For the idea
   [BMC-Firmware#22](https://github.com/excavador-turing/BMC-Firmware/discussions/22).

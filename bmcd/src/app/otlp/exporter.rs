@@ -17,7 +17,11 @@
 
 use super::settings::{parse_endpoint, Config};
 use bytes::Bytes;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, RETRY_AFTER};
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 pub const TIMEOUT: Duration = Duration::from_secs(10);
@@ -37,6 +41,47 @@ pub struct Failure {
     pub retry_after: Option<Duration>,
 }
 
+/// Looks a host name up, blocking.
+pub type Lookup = fn(&str) -> std::io::Result<Vec<SocketAddr>>;
+
+pub fn system_lookup(host: &str) -> std::io::Result<Vec<SocketAddr>> {
+    Ok((host, 0).to_socket_addrs()?.collect())
+}
+
+/// Name lookups on threads of their own. The runtime waits for its blocking
+/// pool when the daemon exits, and a lookup can hang for long; nothing waits
+/// for these threads.
+struct Detached(Lookup);
+
+/// Threads that may be looking up at once.
+const MAX_LOOKUPS: usize = 4;
+static LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+
+impl Resolve for Detached {
+    fn resolve(&self, name: Name) -> Resolving {
+        let lookup = self.0;
+        Box::pin(async move {
+            if LOOKUPS.fetch_add(1, Ordering::Relaxed) >= MAX_LOOKUPS {
+                LOOKUPS.fetch_sub(1, Ordering::Relaxed);
+                return Err("too many name lookups are waiting".into());
+            }
+            let (answer, answered) = tokio::sync::oneshot::channel();
+            std::thread::Builder::new()
+                .name("otlp-lookup".to_string())
+                .spawn(move || {
+                    let found = lookup(name.as_str());
+                    LOOKUPS.fetch_sub(1, Ordering::Relaxed);
+                    let _ = answer.send(found);
+                })
+                .inspect_err(|_| {
+                    LOOKUPS.fetch_sub(1, Ordering::Relaxed);
+                })?;
+            let addresses: Addrs = Box::new(answered.await??.into_iter());
+            Ok(addresses)
+        })
+    }
+}
+
 pub struct Sender {
     client: reqwest::Client,
     url: reqwest::Url,
@@ -44,10 +89,11 @@ pub struct Sender {
 }
 
 impl Sender {
-    pub fn new(config: &Config, timeout: Duration) -> Result<Self, &'static str> {
+    pub fn new(config: &Config, timeout: Duration, lookup: Lookup) -> Result<Self, &'static str> {
         let url = parse_endpoint(&config.settings.endpoint).map_err(|_| "no usable endpoint")?;
         let mut builder = reqwest::Client::builder()
             .use_native_tls()
+            .dns_resolver(Arc::new(Detached(lookup)))
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(timeout)

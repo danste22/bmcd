@@ -104,7 +104,8 @@ impl<S: Subscriber> Layer<S> for QueueLayer {
             Level::ERROR => (17, "ERROR"),
         };
         let mut attributes = fields.attributes;
-        attributes.push(("target".into(), Value::Str(target)));
+        // First: see `Record::is_audit`.
+        attributes.insert(0, ("target".into(), Value::Str(target)));
         self.0.push(Record {
             source: Source::Daemon,
             monotonic_ns: monotonic_ns(),
@@ -253,6 +254,7 @@ mod tests {
             assert!(first.attributes.contains(&expected), "{expected:?}");
         }
         assert_eq!(records[1].body, "power by root");
+        assert!(records[1].is_audit() && !first.is_audit());
         let audit = ("target".into(), Value::Str("audit".into()));
         assert!(records[1].attributes.contains(&audit));
     }

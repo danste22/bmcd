@@ -93,7 +93,7 @@ fn refused(refusal: Refusal) -> LegacyResponse {
 }
 
 /// The audit line: what goes to the system log as well (see `main.rs`).
-fn audit(request: &HttpRequest, asked: &str, outcome: &Result<(), Refusal>) {
+fn audit(request: &HttpRequest, asked: &str, outcome: &str) {
     let action = "otlp_set";
     let actor = actor_label(request.extensions().get::<Actor>());
     let peer = request
@@ -101,10 +101,6 @@ fn audit(request: &HttpRequest, asked: &str, outcome: &Result<(), Refusal>) {
         .peer_addr()
         .unwrap_or_default()
         .to_string();
-    let outcome = match outcome {
-        Ok(()) => "done".to_string(),
-        Err(refusal) => refusal.to_string(),
-    };
     tracing::info!(
         target: "audit",
         action,
@@ -141,14 +137,23 @@ async fn put(
         host.as_deref().unwrap_or("(none)"),
         body.enabled
     ));
-    let outcome = service.configure(Change {
+    let change = Change {
         enabled: body.enabled,
         endpoint: body.endpoint,
         ca_certificate: body.ca_certificate,
         headers: body.headers,
         include_kernel: body.include_kernel,
-    });
-    audit(&request, &asked, &outcome);
+    };
+    // Also before the change is applied, when it takes the server away that
+    // would have been told of it.
+    let outcome = service
+        .configure(change, || audit(&request, &asked, "requested"))
+        .await;
+    let said = match &outcome {
+        Ok(()) => "done".to_string(),
+        Err(refusal) => refusal.to_string(),
+    };
+    audit(&request, &asked, &said);
     outcome.map_err(refused)?;
     Ok(HttpResponse::Ok().json(service.view()))
 }
@@ -161,10 +166,13 @@ async fn test(service: web::Data<OtlpService>) -> Result<HttpResponse, LegacyRes
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::otlp::encode::decode;
+    use crate::app::otlp::layer::QueueLayer;
     use crate::app::otlp::tests::{Board, Collector};
     use actix_web::test::{call_service, init_service, read_body_json, TestRequest};
     use actix_web::App;
     use serde_json::{json, Value};
+    use tracing_subscriber::layer::SubscriberExt;
 
     const URI: &str = "/bmc/otlp";
 
@@ -268,6 +276,41 @@ mod tests {
         }
     }
 
+    /// The server that export is taken away from is told so.
+    #[test]
+    fn the_server_being_left_gets_the_audit_line() {
+        let old = Collector::start(&[]);
+        let new = Collector::start(&[]);
+        let board = Board::new();
+        let subscriber = tracing_subscriber::registry().with(QueueLayer(board.queue.clone()));
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        tracing::subscriber::with_default(subscriber, || {
+            actix_web::rt::System::new().block_on(async {
+                // Nothing is sent by itself during the test.
+                let service = web::Data::new(board.patient_service());
+                let app = app!(service);
+                for body in [
+                    json!({ "enabled": true, "endpoint": old.url, "include_kernel": false }),
+                    json!({ "enabled": true, "endpoint": new.url }),
+                    json!({ "enabled": false }),
+                ] {
+                    let request = TestRequest::put().uri(URI).set_json(body);
+                    let response = call_service(&app, request.to_request()).await;
+                    assert_eq!(response.status(), StatusCode::OK);
+                }
+            });
+        });
+        for (server, enabled) in [(&old, "true"), (&new, "false")] {
+            let said: Vec<_> = server
+                .requests()
+                .iter()
+                .flat_map(|r| decode::bodies(&r.body))
+                .collect();
+            let expected = format!("enabled={enabled} requested");
+            assert!(said.iter().any(|l| l.ends_with(&expected)), "{said:?}");
+        }
+    }
+
     /// Everything logged, at any level, while settings with a secret are set,
     /// used and refused.
     #[test]
@@ -301,6 +344,7 @@ mod tests {
         });
         let log = String::from_utf8(captured.0.lock().expect("log").clone()).expect("utf8");
         let lines: Vec<_> = log.lines().filter(|l| l.contains(" audit: ")).collect();
+        // The second PUT is refused, so it leaves no server and says one line.
         assert_eq!(lines.len(), 2, "{log}");
         assert!(lines[0].contains("endpoint_host=127.0.0.1 enabled=true done"));
         for secret in ["s3cret", "hunter2", "q9z"] {
