@@ -22,9 +22,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   [BMC-Firmware#312](https://github.com/excavador-turing/BMC-Firmware/issues/312)).
   Thank you.
   - bmcd rewrites the `/etc/network/interfaces` it wrote earlier when it
-    starts, and the new `bmcd --rewrite-interfaces` does it before the network
-    starts. A firmware that runs that at boot also covers the first boot after
-    an update. A file written by hand is never touched.
+    starts, and the new `bmcd --rewrite-interfaces` moves the VLAN lines before
+    the network starts. A firmware that runs that at boot also covers the first
+    boot after an update. A file written by hand is never touched.
 
 ## [2.59.0] — 2026-12-28
 

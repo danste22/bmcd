@@ -143,8 +143,10 @@ pub fn render_with(
             ));
         } else {
             // The primary must already be a member when the option is set.
+            // br0 depends on bond0, so a line that fails here would leave br0
+            // with no address: losing the preference is the smaller harm.
             out.push_str(
-                "  post-up ip link set dev bond0 type bond primary ge0 primary_reselect failure\n",
+                "  post-up ip link set dev bond0 type bond primary ge0 primary_reselect failure || true\n",
             );
         }
         out.push('\n');
@@ -200,9 +202,10 @@ pub fn render_with(
     out
 }
 
-/// Set when a VLAN line failed at boot, so filtering is not turned on over a
-/// half-made table. `/run` is empty at every boot.
-const VLAN_FAILED_FLAG: &str = "/run/bmcd-br0-vlan.failed";
+/// Made before the VLAN lines and removed by one that fails. Filtering is
+/// turned on only while it is there, so anything that goes wrong, this file
+/// included, leaves filtering off. `/run` is empty at every boot.
+const VLAN_OK_FLAG: &str = "/run/bmcd-br0-vlan.ok";
 
 /// The switch lines of the br0 stanza.
 ///
@@ -224,14 +227,19 @@ fn push_boot_lines(out: &mut String, commands: &[Command]) {
     let spanning_tree = |c: &Command| c.iter().any(|word| word == "stp_state");
     let guarded = commands.iter().any(filtering);
     if guarded {
-        out.push_str(&format!("  pre-up rm -f {VLAN_FAILED_FLAG} || true\n"));
+        out.push_str(&format!("  pre-up touch {VLAN_OK_FLAG} || true\n"));
     }
     for command in commands.iter().filter(|c| !spanning_tree(c)) {
         let line = shell_join(command);
         out.push_str(&if filtering(command) {
-            format!("  pre-up test -e {VLAN_FAILED_FLAG} || {line} || true\n")
+            format!("  pre-up test -e {VLAN_OK_FLAG} && {line} || true\n")
         } else if guarded && !is_best_effort(command) {
-            format!("  pre-up {line} || touch {VLAN_FAILED_FLAG} || true\n")
+            // The commands are fixed words, port names and numbers, so they
+            // can stand inside the quotes.
+            format!(
+                "  pre-up {line} || {{ rm -f {VLAN_OK_FLAG}; \
+                 echo 'bmcd: VLAN filtering stays off, this failed: {line}'; }} || true\n"
+            )
         } else {
             // A delete that finds nothing to delete says nothing about the
             // table: see `is_best_effort`.
@@ -317,17 +325,39 @@ pub fn write_interfaces_with(
     Ok(true)
 }
 
-/// `bmcd --rewrite-interfaces`: before the network starts, write a file an
-/// earlier bmcd wrote the way this one writes it. The first boot of an updated
-/// board would otherwise bring the network up from the old lines. Returns the
-/// line to log, if there is anything to say.
+/// True when the br0 stanza still sets VLANs or filtering in `post-up`, after
+/// the DHCP client has started: what bmcd 2.59.0 and older wrote.
+fn has_late_vlan_lines(contents: &str) -> bool {
+    let mut in_br0 = false;
+    contents.lines().any(|line| {
+        let mut words = line.split_whitespace();
+        match words.next() {
+            Some("iface") => in_br0 = words.next() == Some(INTERFACE),
+            Some("auto") => in_br0 = false,
+            Some("post-up") if in_br0 => {
+                return line.contains("bridge vlan ") || line.contains("vlan_filtering")
+            }
+            _ => {}
+        }
+        false
+    })
+}
+
+/// `bmcd --rewrite-interfaces`: before the network starts, move the VLAN lines
+/// an earlier bmcd wrote to where this one writes them. The first boot of an
+/// updated board would otherwise ask for its lease before the VLANs are set.
+/// Returns the line to log, if there is anything to say.
 ///
-/// The wording changes, never what the file says. It is rewritten only when
-/// bmcd wrote it, its address can be read, and the switch document in its
-/// header is the one saved in `switch.json`. When the two differ (a confirm cut
-/// short, a hand edit), the file is left as it is and the daemon sorts it out
-/// once the network is up: see `boot_apply`. A trial is never read: it lives in
-/// `/run`, which is empty at boot.
+/// Nothing is done unless there is such a line, so any other difference, a hand
+/// edit included, stays for this boot's network. The daemon still rewrites it
+/// when it starts. When there is a line to move, the whole file is written
+/// again, and a hand edit in it is lost here rather than then.
+///
+/// It is rewritten only when bmcd wrote it, its address can be read, and the
+/// switch document in its header is the one saved in `switch.json`. When the
+/// two differ (a confirm cut short, a hand edit), the file is left as it is and
+/// the daemon sorts it out once the network is up: see `boot_apply`. A trial is
+/// never read: it lives in `/run`, which is empty at boot.
 pub fn rewrite_before_network(
     interfaces: &Path,
     switch_config: &Path,
@@ -340,20 +370,17 @@ pub fn rewrite_before_network(
         Err(e) => return left(format!("cannot read it: {e}")),
     };
     let parsed = parse(&contents);
-    if !parsed.ours {
+    if !parsed.ours || !has_late_vlan_lines(&contents) {
         return None;
     }
-    // No header, no switch lines: nothing here runs in the wrong order.
-    let header = switch_from_header(&contents)?;
+    let Some(header) = switch_from_header(&contents) else {
+        return left("it has no readable switch header".to_string());
+    };
     let Some(address) = parsed.document else {
         return left("its address cannot be read".to_string());
     };
     let saved = match std::fs::read(switch_config) {
         Ok(raw) => SwitchDocument::from_json_slice(&raw),
-        // A board where no switch change was ever confirmed.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !header.vlan_filtering => {
-            return None
-        }
         Err(e) => return left(format!("cannot read {}: {e}", switch_config.display())),
     };
     let Some(saved) = saved else {
@@ -365,10 +392,8 @@ pub fn rewrite_before_network(
             switch_config.display()
         ));
     }
+    // Never the same as `contents`: this writes no VLAN line as `post-up`.
     let wanted = render_with(&address, &saved, bond_executor);
-    if wanted == contents {
-        return None;
-    }
     let mode = std::fs::metadata(interfaces)
         .ok()
         .map(|meta| meta.permissions().mode() & 0o7777);
@@ -536,8 +561,10 @@ mod tests {
 
     /// Runs the `pre-up` lines as ifupdown-ng does, each in its own `sh -c`
     /// and stopping at the first that fails, with `ip` and `bridge` replaced
-    /// by scripts that fail for arguments holding `failing`.
-    fn run_pre_up(failing: &str) -> String {
+    /// by scripts that fail for arguments holding `failing`. The ok file is at
+    /// `ok` inside a scratch directory. Returns what `ip` and `bridge` were
+    /// asked, and what the lines printed.
+    fn run_pre_up_with(failing: &str, ok: &str) -> (String, String) {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::TempDir::with_prefix("switch-pre-up").expect("temp dir");
         let log = dir.path().join("log");
@@ -554,23 +581,60 @@ mod tests {
             .unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let flag = dir.path().join("failed");
-        // Left over from an earlier `ifup`: the first line must remove it.
-        std::fs::write(&flag, "").unwrap();
+        let flag = dir.path().join(ok);
         let text = render(&AddressDocument::Dhcp, &trunk(SecondUplink::Redundant));
+        let mut printed = String::new();
         for line in hooks(&text, "pre-up") {
-            let line = line.replace(VLAN_FAILED_FLAG, flag.to_str().unwrap());
-            let status = std::process::Command::new("/bin/sh")
+            let line = line.replace(VLAN_OK_FLAG, flag.to_str().unwrap());
+            let output = std::process::Command::new("/bin/sh")
                 .args(["-c", &line])
                 .env(
                     "PATH",
                     format!("{}:/usr/bin:/bin", dir.path().to_str().unwrap()),
                 )
-                .status()
+                .output()
                 .unwrap();
-            assert!(status.success(), "this line would stop ifup: {line}");
+            assert!(output.status.success(), "this line would stop ifup: {line}");
+            printed.push_str(&String::from_utf8(output.stdout).unwrap());
         }
-        std::fs::read_to_string(&log).unwrap()
+        (std::fs::read_to_string(&log).unwrap(), printed)
+    }
+
+    fn run_pre_up(failing: &str) -> String {
+        run_pre_up_with(failing, "vlan.ok").0
+    }
+
+    /// Without the ok file nothing says the table is whole.
+    #[test]
+    fn an_ok_file_that_cannot_be_made_leaves_filtering_off_and_fails_no_line() {
+        let (ran, _) = run_pre_up_with("nothing fails", "no-such-directory/vlan.ok");
+        assert!(ran.contains("vlan add dev br0 vid 10"), "{ran}");
+        assert!(!ran.contains("vlan_filtering"), "{ran}");
+    }
+
+    #[test]
+    fn a_failed_vlan_line_says_which_one() {
+        let (_, printed) = run_pre_up_with("vlan add dev node1 vid 20", "vlan.ok");
+        assert_eq!(
+            printed,
+            "bmcd: VLAN filtering stays off, this failed: \
+             bridge vlan add dev node1 vid 20 pvid untagged\n"
+        );
+        assert_eq!(run_pre_up_with("nothing fails", "vlan.ok").1, "");
+    }
+
+    /// br0 depends on bond0: a failing line there would cost br0 its address.
+    #[test]
+    fn the_active_backup_preference_cannot_fail_bond0() {
+        let text = render_with(
+            &AddressDocument::Dhcp,
+            &trunk(SecondUplink::ActiveBackup),
+            true,
+        );
+        assert!(
+            text.contains("primary ge0 primary_reselect failure || true\n"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -636,7 +700,7 @@ mod tests {
         );
         assert!(
             text.contains(&format!(
-                "  pre-up bridge vlan del dev node1 vid 1 || touch {VLAN_FAILED_FLAG} || true\n"
+                "  pre-up bridge vlan del dev node1 vid 1 || {{ rm -f {VLAN_OK_FLAG}; "
             )),
             "{text}"
         );
@@ -652,7 +716,8 @@ mod tests {
             .filter(|l| !l.starts_with("  pre-up "))
             .filter(|l| !l.starts_with("  post-up ip link set dev br0"))
             .map(|l| format!("{l}\n"))
-            .collect();
+            .collect::<String>()
+            .replace("reselect failure || true\n", "reselect failure\n");
         for command in layout_plan(&boot_baseline(switch), switch) {
             let tolerated = if is_best_effort(&command) {
                 " || true"
@@ -777,6 +842,35 @@ mod tests {
                 "{case}: said it wrote"
             );
         }
+    }
+
+    /// A hand edit inside a file with the marker stays for this boot when there
+    /// is no line to move, whether the file is current or flat.
+    #[test]
+    fn a_hand_edit_with_no_post_up_vlan_line_is_left_alone() {
+        let flat = Preset::flat().expand();
+        for switch in [Preset::Split.expand(), flat] {
+            let text = render_with(&AddressDocument::Dhcp, &switch, true).replace(
+                "  wait-delay 15\n",
+                "  wait-delay 15\n  hwaddress 02:00:00:00:00:01\n  \
+                 post-up ip route add 10.9.0.0/16 dev br0\n",
+            );
+            let board = Board::new(&text, Some(&switch));
+            assert_eq!(board.rewrite(), None);
+            assert_eq!(board.interfaces(), text);
+        }
+    }
+
+    /// Only the br0 stanza is what runs late.
+    #[test]
+    fn a_vlan_line_in_another_stanza_is_not_one_to_move() {
+        assert!(!has_late_vlan_lines(
+            "iface br0 inet dhcp\n  wait-delay 15\niface x inet manual\n  \
+             post-up bridge vlan add dev x vid 5\n"
+        ));
+        assert!(has_late_vlan_lines(
+            "iface br0 inet dhcp\n  post-up ip link set dev br0 type bridge vlan_filtering 1\n"
+        ));
     }
 
     #[test]
