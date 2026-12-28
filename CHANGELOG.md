@@ -10,6 +10,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **A failed login answers 401, not 403.** Wrong credentials on
+  `POST /api/bmc/authenticate` are 401 with `WWW-Authenticate: Bearer`,
+  including from a browser, so the browser does not put up a password
+  popup. A login body that cannot be read or parsed is 400 with a fixed
+  text. 403 stays for the factory-password gate and for a cross-site
+  refusal. A ban is still 429.
+
 ## [2.58.0] — 2026-12-27
 
 ### Added
