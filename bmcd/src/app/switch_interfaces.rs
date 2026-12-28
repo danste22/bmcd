@@ -195,18 +195,51 @@ pub fn render_with(
         }
     }
 
-    for command in layout_plan(&boot_baseline(switch), switch) {
-        // ifupdown stops at a `post-up` that fails, and the lines after it
-        // would never run. A delete that may find nothing to delete must not
-        // be allowed to do that: see `is_best_effort`.
-        let tolerated = if is_best_effort(&command) {
-            " || true"
-        } else {
-            ""
-        };
-        out.push_str(&format!("  post-up {}{tolerated}\n", shell_join(&command)));
-    }
+    push_boot_lines(&mut out, &layout_plan(&boot_baseline(switch), switch));
     out
+}
+
+/// Set when a VLAN line failed at boot, so filtering is not turned on over a
+/// half-made table. `/run` is empty at every boot.
+const VLAN_FAILED_FLAG: &str = "/run/bmcd-br0-vlan.failed";
+
+/// The switch lines of the br0 stanza.
+///
+/// ifupdown-ng 0.12.1 runs, for `ifup br0`: the bridge executor (creates br0
+/// and adds the ports), then the `pre-up` lines, then the DHCP client, then
+/// the `post-up` lines. The VLAN lines are `pre-up`, so that the BMC is in its
+/// VLAN before it asks for a lease.
+///
+/// A `pre-up` line that exits non-zero stops `ifup` before br0 gets any
+/// address, which loses the BMC. So no `pre-up` line may fail. Turning on
+/// filtering is skipped instead when a VLAN line before it failed: the bridge
+/// then stays flat and the board stays reachable.
+///
+/// Spanning tree stays `post-up`: it says nothing about which VLAN the lease
+/// comes from, and before the DHCP client it would hold back the first
+/// requests while the ports listen and learn.
+fn push_boot_lines(out: &mut String, commands: &[Command]) {
+    let filtering = |c: &Command| c.ends_with(&["vlan_filtering".to_string(), "1".to_string()]);
+    let spanning_tree = |c: &Command| c.iter().any(|word| word == "stp_state");
+    let guarded = commands.iter().any(filtering);
+    if guarded {
+        out.push_str(&format!("  pre-up rm -f {VLAN_FAILED_FLAG} || true\n"));
+    }
+    for command in commands.iter().filter(|c| !spanning_tree(c)) {
+        let line = shell_join(command);
+        out.push_str(&if filtering(command) {
+            format!("  pre-up test -e {VLAN_FAILED_FLAG} || {line} || true\n")
+        } else if guarded && !is_best_effort(command) {
+            format!("  pre-up {line} || touch {VLAN_FAILED_FLAG} || true\n")
+        } else {
+            // A delete that finds nothing to delete says nothing about the
+            // table: see `is_best_effort`.
+            format!("  pre-up {line} || true\n")
+        });
+    }
+    for command in commands.iter().filter(|c| spanning_tree(c)) {
+        out.push_str(&format!("  post-up {}\n", shell_join(command)));
+    }
 }
 
 /// Read the `# bmcd-switch:` header, if this daemon wrote one.
@@ -290,7 +323,7 @@ fn shell_join(command: &Command) -> String {
             if part.is_empty()
                 || part.contains(|c: char| c.is_whitespace() || "\"'\\$`".contains(c))
             {
-                // post-up is not a shell script with mid-line comments; still
+                // A hook line is not a shell script with mid-line comments; still
                 // quote empties and metacharacters so ifupdown-ng passes argv
                 // intact.
                 format!("'{}'", part.replace('\'', "'\\''"))
@@ -348,19 +381,162 @@ mod tests {
         assert_eq!(back, switch);
     }
 
-    #[test]
-    fn trunk_hooks_program_br0_self() {
-        let switch = Preset::Trunk {
+    fn trunk(second_uplink: SecondUplink) -> SwitchDocument {
+        Preset::Trunk {
             management_vid: 10,
             node_vid: 20,
-            second_uplink: SecondUplink::Off,
+            second_uplink,
         }
-        .expand();
-        let text = render(&AddressDocument::Dhcp, &switch);
+        .expand()
+    }
+
+    /// The commands of the br0 stanza's lines of one kind.
+    fn hooks<'a>(text: &'a str, kind: &str) -> Vec<&'a str> {
+        let stanza = text.split("iface br0 ").nth(1).expect("br0 stanza");
+        stanza
+            .lines()
+            .filter_map(|l| l.strip_prefix("  ")?.strip_prefix(kind)?.strip_prefix(' '))
+            .collect()
+    }
+
+    #[test]
+    fn trunk_hooks_program_br0_self() {
+        let text = render(&AddressDocument::Dhcp, &trunk(SecondUplink::Off));
         assert!(
-            text.contains("post-up bridge vlan add dev br0 vid 10 pvid untagged self"),
+            text.contains("pre-up bridge vlan add dev br0 vid 10 pvid untagged self"),
             "{text}"
         );
+    }
+
+    /// The DHCP client starts after `pre-up` and before `post-up`, so every
+    /// VLAN line must be `pre-up`, with filtering turned on last.
+    #[test]
+    fn every_vlan_line_runs_before_the_address_is_set() {
+        let fixed = AddressDocument::Static(crate::app::address_document::StaticAddress {
+            address: "10.0.0.5".parse().unwrap(),
+            prefix: 24,
+            gateway: Some("10.0.0.1".parse().unwrap()),
+            dns: vec!["10.0.0.1".parse().unwrap()],
+            search: None,
+        });
+        for uplink in [
+            SecondUplink::Off,
+            SecondUplink::Redundant,
+            SecondUplink::Lag,
+            SecondUplink::ActiveBackup,
+        ] {
+            for address in [&AddressDocument::Dhcp, &fixed] {
+                let switch = trunk(uplink);
+                let text = render_with(address, &switch, true);
+                let before = hooks(&text, "pre-up");
+                for command in layout_plan(&boot_baseline(&switch), &switch) {
+                    let line = shell_join(&command);
+                    if !line.contains("stp_state") {
+                        assert!(before.iter().any(|l| l.contains(&line)), "{line}: {text}");
+                    }
+                }
+                assert!(
+                    before.last().unwrap().contains("vlan_filtering 1"),
+                    "{text}"
+                );
+                assert!(before.iter().all(|l| l.ends_with(" || true")), "{text}");
+                assert!(
+                    hooks(&text, "post-up")
+                        .iter()
+                        .all(|l| l.contains("stp_state")),
+                    "{text}"
+                );
+                assert_eq!(address_for_rewrite(&text).as_ref(), Ok(address));
+                assert_eq!(switch_from_header(&text), Some(switch));
+                if uplink.bonded() {
+                    assert!(before.iter().any(|l| l.contains("dev bond0 vid")), "{text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spanning_tree_is_left_to_after_the_address() {
+        let mut switch = trunk(SecondUplink::Redundant);
+        switch.stp = true;
+        let text = render(&AddressDocument::Dhcp, &switch);
+        assert_eq!(
+            hooks(&text, "post-up"),
+            ["ip link set dev br0 type bridge stp_state 1"]
+        );
+        assert!(
+            !hooks(&text, "pre-up")
+                .iter()
+                .any(|l| l.contains("stp_state")),
+            "{text}"
+        );
+    }
+
+    /// Runs the `pre-up` lines as ifupdown-ng does, each in its own `sh -c`
+    /// and stopping at the first that fails, with `ip` and `bridge` replaced
+    /// by scripts that fail for arguments holding `failing`.
+    fn run_pre_up(failing: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::with_prefix("switch-pre-up").expect("temp dir");
+        let log = dir.path().join("log");
+        for tool in ["ip", "bridge"] {
+            let path = dir.path().join(tool);
+            std::fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\necho \"{tool} $*\" >> {}\n\
+                     case \"{tool} $*\" in *\"{failing}\"*) exit 1 ;; esac\n",
+                    log.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let flag = dir.path().join("failed");
+        // Left over from an earlier `ifup`: the first line must remove it.
+        std::fs::write(&flag, "").unwrap();
+        let text = render(&AddressDocument::Dhcp, &trunk(SecondUplink::Redundant));
+        for line in hooks(&text, "pre-up") {
+            let line = line.replace(VLAN_FAILED_FLAG, flag.to_str().unwrap());
+            let status = std::process::Command::new("/bin/sh")
+                .args(["-c", &line])
+                .env(
+                    "PATH",
+                    format!("{}:/usr/bin:/bin", dir.path().to_str().unwrap()),
+                )
+                .status()
+                .unwrap();
+            assert!(status.success(), "this line would stop ifup: {line}");
+        }
+        std::fs::read_to_string(&log).unwrap()
+    }
+
+    #[test]
+    fn filtering_is_turned_on_when_every_line_worked() {
+        let ran = run_pre_up("nothing fails");
+        assert!(ran.contains("vlan_filtering 1"), "{ran}");
+    }
+
+    /// The bridge's own delete may find nothing: that is not a failure.
+    #[test]
+    fn a_delete_that_finds_nothing_does_not_hold_filtering_back() {
+        let ran = run_pre_up("vlan del dev br0 vid 1 self");
+        assert!(ran.contains("vlan_filtering 1"), "{ran}");
+    }
+
+    /// The BMC stays on a flat bridge, with an address, when its VLAN or a
+    /// port's could not be set.
+    #[test]
+    fn a_failed_vlan_line_leaves_filtering_off_and_fails_no_line() {
+        for failing in [
+            "vlan add dev br0 vid 10",
+            "vlan del dev node1 vid 1",
+            "vlan add dev node1 vid 20",
+        ] {
+            let ran = run_pre_up(failing);
+            assert!(ran.contains(failing), "{ran}");
+            assert!(!ran.contains("vlan_filtering"), "{failing}: {ran}");
+        }
     }
 
     /// An image with no bond executor cannot bring the bond up from the file,
@@ -387,24 +563,20 @@ mod tests {
         assert!(!bond_executor_in(&[]));
     }
 
-    /// `ifupdown` stops at a failing `post-up`, so the delete of an entry that
-    /// may not exist must not be able to fail the lines after it.
+    /// A delete that may find nothing to delete does not mark the table as
+    /// failed; every other line does.
     #[test]
-    fn a_post_up_that_may_find_nothing_to_delete_cannot_fail_the_rest() {
-        let switch = Preset::Trunk {
-            management_vid: 10,
-            node_vid: 20,
-            second_uplink: SecondUplink::Off,
-        }
-        .expand();
-        let text = render(&AddressDocument::Dhcp, &switch);
+    fn only_the_bridges_own_delete_is_tolerated() {
+        let text = render(&AddressDocument::Dhcp, &trunk(SecondUplink::Off));
         assert!(
-            text.contains("  post-up bridge vlan del dev br0 vid 1 self || true\n"),
+            text.contains("  pre-up bridge vlan del dev br0 vid 1 self || true\n"),
             "{text}"
         );
         assert!(
-            !text.contains("dev node1 vid 1 || true"),
-            "only the bridge's own delete is tolerated: {text}"
+            text.contains(&format!(
+                "  pre-up bridge vlan del dev node1 vid 1 || touch {VLAN_FAILED_FLAG} || true\n"
+            )),
+            "{text}"
         );
     }
 

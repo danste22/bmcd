@@ -10,6 +10,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **The BMC asks for its DHCP lease only after the VLANs are set.** With a
+  switch layout that uses VLANs, the lease request could go out while every
+  port was still in one bridge, so a DHCP server on the wrong VLAN could
+  answer. The BMC was then unreachable until the lease ran out, and a firmware
+  update could roll back. If a VLAN setting fails at boot, VLAN filtering stays
+  off and the BMC keeps an address, as before.
+  Reported, with the cause, by mdella ([@mdella](https://github.com/mdella),
+  [BMC-Firmware#312](https://github.com/excavador-turing/BMC-Firmware/issues/312)).
+  Thank you.
+  - bmcd rewrites the `/etc/network/interfaces` it wrote earlier when it
+    starts, so the fix works from the next boot after that. The first boot of an
+    updated board still reads the old file.
+
 ## [2.59.0] — 2026-12-28
 
 ### Fixed
