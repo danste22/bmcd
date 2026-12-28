@@ -26,9 +26,11 @@ use crate::app::acme::{read_json, write_json};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::task::Poll;
 use std::time::Duration;
 use tokio::runtime::Handle;
@@ -37,13 +39,16 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-/// How long the last send may take when the daemon stops. The init script
-/// starts the new daemon one second after it asked this one to stop, and this
-/// one still holds the hardware.
-const LAST_FLUSH: Duration = Duration::from_millis(400);
+/// How long after the daemon is told to stop the last records may be sent. The
+/// init script starts the new daemon one second after it asked this one to
+/// stop, and this one still holds the hardware. The servers stop beside it, so
+/// this is counted from the signal and adds nothing after them.
+const LAST_FLUSH: Duration = Duration::from_millis(600);
 /// How long the server that is being left gets for what is queued, the audit
 /// line of the change first.
 const FAREWELL: Duration = Duration::from_secs(2);
+/// How often the queue is looked at while the daemon stops.
+const LAST_LOOK: Duration = Duration::from_millis(20);
 
 /// The waits, and what the tests put in place of the system.
 #[derive(Debug, Clone, Copy)]
@@ -135,9 +140,16 @@ struct Shared {
     cursor: PathBuf,
     boot_id: Option<String>,
     timing: Timing,
+    /// Once the daemon is being stopped: when sending ends.
+    stop_by: OnceLock<Instant>,
 }
 
 impl Shared {
+    /// Said by whoever learns first that the daemon is being stopped.
+    fn daemon_stops(&self) -> Instant {
+        *self.stop_by.get_or_init(|| Instant::now() + LAST_FLUSH)
+    }
+
     fn counters(&self) -> MutexGuard<'_, Counters> {
         self.counters.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -171,21 +183,97 @@ impl Shared {
     }
 }
 
+/// What the service tells the exporter.
+#[derive(Clone, Copy)]
+enum Order {
+    Run,
+    /// End now. A batch being sent goes back to the queue.
+    Abort,
+    /// Send what is queued and end, at this time at the latest.
+    Finish(Instant),
+}
+
 struct Running {
-    stop: watch::Sender<bool>,
+    order: watch::Sender<Order>,
     exporter: JoinHandle<()>,
     kernel: Option<JoinHandle<()>>,
-    sender: Arc<Sender>,
 }
 
 impl Running {
-    /// Tells both tasks to end. A batch being sent goes back to the queue.
-    fn stop(self) -> JoinHandle<()> {
-        let _ = self.stop.send(true);
-        if let Some(kernel) = self.kernel {
+    /// Stops the reading and tells the exporter how to end.
+    fn end(&self, order: Order) {
+        if let Some(kernel) = &self.kernel {
             kernel.abort();
         }
-        self.exporter
+        self.order.send_replace(order);
+    }
+}
+
+/// Completes at the first of the signals `numbers`, listened for from this
+/// call on.
+fn stop_signal(numbers: &[i32]) -> impl Future<Output = ()> + Send {
+    let mut signals: Vec<_> = numbers
+        .iter()
+        .filter_map(|&number| signal(SignalKind::from_raw(number)).ok())
+        .collect();
+    std::future::poll_fn(move |cx| {
+        if signals.iter_mut().any(|s| s.poll_recv(cx).is_ready()) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+}
+
+/// What ends the exporter: an order, or the daemon being stopped.
+struct Orders {
+    order: watch::Receiver<Order>,
+    signal: Pin<Box<dyn Future<Output = ()> + Send>>,
+    signalled: bool,
+    shared: Arc<Shared>,
+}
+
+impl Orders {
+    fn new(shared: Arc<Shared>, order: watch::Receiver<Order>) -> Self {
+        Orders {
+            order,
+            signal: Box::pin(stop_signal(shared.timing.stop_signals)),
+            signalled: false,
+            shared,
+        }
+    }
+
+    /// Also when the service let go of the exporter.
+    fn aborted(&self) -> bool {
+        matches!(*self.order.borrow(), Order::Abort) || self.order.has_changed().is_err()
+    }
+
+    /// Ordered to finish: nothing more is to be waited for.
+    fn finishing(&self) -> bool {
+        matches!(*self.order.borrow(), Order::Finish(_))
+    }
+
+    /// When sending ends, once it is to end.
+    fn by(&self) -> Option<Instant> {
+        let ordered = match *self.order.borrow() {
+            Order::Finish(by) => Some(by),
+            _ => None,
+        };
+        ordered
+            .into_iter()
+            .chain(self.shared.stop_by.get().copied())
+            .min()
+    }
+
+    /// Returns when there is a new order, or at the stop signal.
+    async fn changed(&mut self) {
+        tokio::select! {
+            _ = self.order.changed() => {}
+            _ = &mut self.signal, if !self.signalled => {
+                self.signalled = true;
+                self.shared.daemon_stops();
+            }
+        }
     }
 }
 
@@ -244,34 +332,80 @@ fn body(records: &[Record], os_version: Option<&str>) -> Bytes {
     .into()
 }
 
-/// Sends batches until told to stop. A change of state is logged, once.
-async fn export(shared: Arc<Shared>, sender: Arc<Sender>, mut stop: watch::Receiver<bool>) {
+/// The answer to one request, or `None` when it is not to be waited for. A
+/// request that is under way when the daemon is told to stop is not cut off
+/// and sent again: it has the time that is left.
+async fn deliver(
+    sender: &Sender,
+    body: Bytes,
+    orders: &mut Orders,
+) -> Option<Result<u16, Failure>> {
+    let post = sender.post(body);
+    tokio::pin!(post);
+    loop {
+        if orders.aborted() {
+            return None;
+        }
+        let by = orders.by();
+        tokio::select! {
+            biased;
+            sent = &mut post => return Some(sent),
+            _ = orders.changed() => {}
+            _ = tokio::time::sleep_until(by.unwrap_or_else(Instant::now)), if by.is_some() => {
+                return None;
+            }
+        }
+    }
+}
+
+/// Sends batches until ordered to end. A change of state is logged, once.
+///
+/// From the stop signal on it sends what is queued, the audit lines first, and
+/// stays for what is logged while the servers stop.
+async fn export(shared: Arc<Shared>, sender: Sender, order: watch::Receiver<Order>) {
+    let mut orders = Orders::new(shared.clone(), order);
     let os_version = crate::app::bmc_info::firmware_version().await;
     let queue = shared.queue.clone();
     let timing = shared.timing;
     let mut failures = 0;
     let mut wait = Some(timing.flush);
     loop {
-        if let Some(wait) = wait {
+        if orders.aborted() {
+            return;
+        }
+        match (orders.by(), wait) {
+            (Some(by), _) if Instant::now() >= by => return,
             // While backing off, a full batch does not cut the wait short.
-            tokio::select! {
+            (None, Some(wait)) => tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
                 _ = queue.batch_ready.notified(), if failures == 0 => {}
-                _ = stop.changed() => return,
-            }
+                _ = orders.changed() => continue,
+            },
+            _ => {}
         }
-        let (batch, more) = queue.take_batch();
+        let mut batch = match orders.by() {
+            Some(_) => queue.take_audit(),
+            None => Vec::new(),
+        };
+        let mut more = true;
         if batch.is_empty() {
-            wait = Some(timing.flush);
+            (batch, more) = queue.take_batch();
+        }
+        if batch.is_empty() {
+            match orders.by() {
+                None => wait = Some(timing.flush),
+                Some(_) if orders.finishing() => return,
+                Some(by) => tokio::select! {
+                    _ = tokio::time::sleep_until(by.min(Instant::now() + LAST_LOOK)) => {}
+                    _ = orders.changed() => {}
+                },
+            }
             continue;
         }
         let body = body(&batch, os_version.as_deref());
-        let sent = tokio::select! {
-            sent = sender.post(body) => sent,
-            _ = stop.changed() => {
-                queue.requeue(batch);
-                return;
-            }
+        let Some(sent) = deliver(&sender, body, &mut orders).await else {
+            queue.requeue(batch);
+            return;
         };
         match sent {
             Ok(_) => {
@@ -291,6 +425,10 @@ async fn export(shared: Arc<Shared>, sender: Arc<Sender>, mut stop: watch::Recei
                 shared.counters().last_error = Some(failure.text);
                 if failure.retry {
                     queue.requeue(batch);
+                    // There is no time to back off while ending.
+                    if orders.by().is_some() {
+                        return;
+                    }
                 } else {
                     queue.refused(&batch);
                 }
@@ -302,28 +440,6 @@ async fn export(shared: Arc<Shared>, sender: Arc<Sender>, mut stop: watch::Recei
                 ));
             }
         }
-    }
-}
-
-/// Sends what is queued, the audit lines first, for as long as it goes well
-/// and until `deadline`. What was not sent stays queued.
-async fn flush(shared: &Shared, sender: &Sender, deadline: Instant) {
-    let os_version = crate::app::bmc_info::firmware_version().await;
-    let mut batch = shared.queue.take_audit();
-    loop {
-        if batch.is_empty() {
-            batch = shared.queue.take_batch().0;
-        }
-        if batch.is_empty() {
-            return;
-        }
-        let post = sender.post(body(&batch, os_version.as_deref()));
-        if !matches!(tokio::time::timeout_at(deadline, post).await, Ok(Ok(_))) {
-            shared.queue.requeue(batch);
-            return;
-        }
-        shared.succeeded(&batch);
-        batch = Vec::new();
     }
 }
 
@@ -375,6 +491,7 @@ impl OtlpService {
                 cursor: paths.kernel_cursor.clone(),
                 boot_id,
                 timing,
+                stop_by: OnceLock::new(),
             }),
             paths,
             kmsg,
@@ -395,7 +512,7 @@ impl OtlpService {
     /// Makes what runs match `state.config`.
     fn apply(&self, state: &mut State) {
         if let Some(running) = state.running.take() {
-            running.stop();
+            running.end(Order::Abort);
         }
         let sender = if state.config.settings.enabled {
             self.sender(&state.config)
@@ -407,17 +524,15 @@ impl OtlpService {
         } else {
             None
         };
-        let Some(sender) = sender.map(Arc::new) else {
+        let Some(sender) = sender else {
             self.shared.queue.disable();
             return;
         };
         self.shared.queue.enable();
-        let (stop, stopped) = watch::channel(false);
-        let exporter = self.runtime.spawn(quietly(export(
-            self.shared.clone(),
-            sender.clone(),
-            stopped,
-        )));
+        let (order, ordered) = watch::channel(Order::Run);
+        let exporter = self
+            .runtime
+            .spawn(quietly(export(self.shared.clone(), sender, ordered)));
         let kernel = state.config.settings.include_kernel.then(|| {
             let shared = self.shared.clone();
             let path = self.kmsg.clone();
@@ -432,10 +547,9 @@ impl OtlpService {
             })
         });
         state.running = Some(Running {
-            stop,
+            order,
             exporter,
             kernel,
-            sender,
         });
     }
 
@@ -481,24 +595,15 @@ impl OtlpService {
     /// network listens for the signal itself.
     async fn stopped(&self) {
         let mut stopping = self.stopping.subscribe();
-        let mut signals: Vec<_> = self
-            .shared
-            .timing
-            .stop_signals
-            .iter()
-            .filter_map(|&number| signal(SignalKind::from_raw(number)).ok())
-            .collect();
-        let signalled = std::future::poll_fn(|cx| {
-            if signals.iter_mut().any(|s| s.poll_recv(cx).is_ready()) {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
+        let signalled = stop_signal(self.shared.timing.stop_signals);
+        // A signal that came before this call is not heard again.
+        if self.shared.stop_by.get().is_none() {
+            tokio::select! {
+                _ = stopping.wait_for(|&stopping| stopping) => {}
+                _ = signalled => {}
             }
-        });
-        tokio::select! {
-            _ = stopping.wait_for(|&stopping| stopping) => {}
-            _ = signalled => {}
         }
+        self.shared.daemon_stops();
     }
 
     /// Stops the export and gives the server that is being left a short time
@@ -507,16 +612,15 @@ impl OtlpService {
         let Some(running) = self.state().running.take() else {
             return;
         };
-        let sender = running.sender.clone();
-        let exporter = running.stop();
-        let flush = quietly(async {
-            // Its batch is back in the queue once it has ended.
-            let _ = exporter.await;
-            flush(&self.shared, &sender, Instant::now() + FAREWELL).await;
-        });
+        running.end(Order::Finish(Instant::now() + FAREWELL));
+        let mut exporter = running.exporter;
         tokio::select! {
-            _ = flush => {}
-            _ = self.stopped() => {}
+            _ = &mut exporter => {}
+            // The change is stored before the servers have stopped.
+            _ = self.stopped() => {
+                running.order.send_replace(Order::Abort);
+                let _ = exporter.await;
+            }
         }
     }
 
@@ -650,25 +754,17 @@ impl OtlpService {
         })
     }
 
-    /// Stops, after one last send of what is queued.
+    /// Stops, once what is queued was sent. The time for that runs from the
+    /// stop signal, so after the servers have stopped little or none is left.
     pub async fn shutdown(&self) {
+        let by = self.shared.daemon_stops();
         self.stopping.send_replace(true);
-        let deadline = Instant::now() + LAST_FLUSH;
         let running = self.state().running.take();
         let Some(running) = running else {
             return;
         };
-        let sender = running.sender.clone();
-        let exporter = running.stop();
-        let _ = tokio::time::timeout_at(
-            deadline,
-            quietly(async {
-                // Its batch is back in the queue once it has ended.
-                let _ = exporter.await;
-                flush(&self.shared, &sender, deadline).await;
-            }),
-        )
-        .await;
+        running.end(Order::Finish(by));
+        let _ = tokio::time::timeout_at(by, running.exporter).await;
         self.shared.queue.disable();
     }
 

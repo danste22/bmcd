@@ -22,6 +22,9 @@
 //!
 //! Logging must never wait for the network and never grow without bound, so
 //! the queue drops its oldest record when it is full and counts it.
+//!
+//! Kernel messages arrive at least once: those in a request that is still
+//! unanswered when the daemon has to be gone are sent again by the next start.
 
 pub mod encode;
 pub mod exporter;

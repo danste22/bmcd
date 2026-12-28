@@ -47,6 +47,7 @@ fn serve<S: Read + Write>(
     mut stream: S,
     requests: &Mutex<Vec<Request>>,
     answers: &Mutex<VecDeque<&'static str>>,
+    delay: Duration,
 ) -> Option<()> {
     let mut read = Vec::new();
     let mut chunk = [0; 4096];
@@ -71,6 +72,7 @@ fn serve<S: Read + Write>(
         head,
         body: read.split_off(start),
     });
+    std::thread::sleep(delay);
     let status = answers
         .lock()
         .expect("answers")
@@ -86,10 +88,15 @@ fn serve<S: Read + Write>(
 
 impl Collector {
     pub fn start(answers: &[&'static str]) -> Self {
-        Self::listen(answers, None)
+        Self::listen(answers, None, Duration::ZERO)
     }
 
-    fn listen(answers: &[&'static str], tls: Option<SslAcceptor>) -> Self {
+    /// Answers each request only after `delay`.
+    pub fn slow(delay: Duration) -> Self {
+        Self::listen(&[], None, delay)
+    }
+
+    fn listen(answers: &[&'static str], tls: Option<SslAcceptor>, delay: Duration) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
         let scheme = if tls.is_some() { "https" } else { "http" };
         let url = format!(
@@ -110,11 +117,11 @@ impl Collector {
                 match &tls {
                     Some(tls) => {
                         if let Ok(stream) = tls.accept(stream) {
-                            serve(stream, &requests, &answers);
+                            serve(stream, &requests, &answers, delay);
                         }
                     }
                     None => {
-                        serve(stream, &requests, &answers);
+                        serve(stream, &requests, &answers, delay);
                     }
                 }
             }
@@ -465,6 +472,58 @@ async fn a_waiting_test_ends_on_the_stop_signal() {
     assert!(started.elapsed() < Duration::from_secs(2));
 }
 
+#[tokio::test]
+async fn a_request_under_way_at_the_stop_is_not_sent_twice() {
+    let collector = Collector::slow(Duration::from_millis(200));
+    let board = Board::new();
+    let service = board.service();
+    set(&service, on(&collector.url)).await.expect("on");
+    board.queue.push(record("under way"));
+    until("asked", || collector.requests().len() == 1).await;
+    board.queue.push(record("queued"));
+    service.shutdown().await;
+    let bodies: Vec<_> = collector
+        .requests()
+        .iter()
+        .map(|r| decode::bodies(&r.body))
+        .collect();
+    assert_eq!(bodies, [vec!["under way"], vec!["queued"]]);
+    assert_eq!(service.view().status.sent, 2);
+}
+
+/// The servers stop between the signal and `shutdown`. The last send runs
+/// beside them, so nothing is added once they are gone, not even by the export
+/// that a change made after the signal starts. A signal of its own here.
+#[tokio::test]
+async fn the_time_to_stop_runs_from_the_signal() {
+    let collector = Collector::start(&[]);
+    let (_listener, url) = silent();
+    let board = Board::new();
+    let service = board.with(Timing {
+        flush: Duration::from_secs(600),
+        stop_signals: &[nix::libc::SIGURG],
+        ..Timing::default()
+    });
+    set(&service, on(&collector.url)).await.expect("on");
+    board.queue.push(record("before the signal"));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    nix::sys::signal::raise(nix::sys::signal::Signal::SIGURG).expect("raise");
+    until("sent", || service.view().status.sent == 1).await;
+    board.queue.push(record("while the servers stop"));
+    until("sent", || service.view().status.sent == 2).await;
+
+    set(&service, on(&url)).await.expect("moved");
+    board.queue.push(record("never answered"));
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let started = std::time::Instant::now();
+    service.shutdown().await;
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
 /// The runtime waits for its blocking pool when it is dropped, so a lookup
 /// that hangs must not be on it.
 #[test]
@@ -588,7 +647,7 @@ fn tls() -> (SslAcceptor, String) {
 #[tokio::test]
 async fn tls_is_checked_against_the_given_ca() {
     let (acceptor, ca) = tls();
-    let collector = Collector::listen(&[], Some(acceptor));
+    let collector = Collector::listen(&[], Some(acceptor), Duration::ZERO);
     let board = Board::new();
     let service = board.service();
     let mut change = on(&collector.url);
