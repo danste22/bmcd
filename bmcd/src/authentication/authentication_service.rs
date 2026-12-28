@@ -1849,7 +1849,7 @@ mod tests {
             .workers(1)
             .on_connect(move |_, extensions| {
                 if verified {
-                    extensions.insert(VerifiedProxy::new("CN=envoy.hive"));
+                    extensions.insert(VerifiedProxy::new("CN=proxy.test"));
                 }
             })
             .bind(("127.0.0.1", 0))
@@ -2354,7 +2354,7 @@ mod tests {
 
     /// A connection that presented a certificate our CA signed.
     fn verified() -> VerifiedProxy {
-        VerifiedProxy::new("CN=envoy.hive")
+        VerifiedProxy::new("CN=proxy.test")
     }
 
     #[actix_web::test]
@@ -2377,7 +2377,7 @@ mod tests {
 
         assert_eq!(
             who,
-            Some(("you@example.com".to_string(), "CN=envoy.hive".to_string()))
+            Some(("you@example.com".to_string(), "CN=proxy.test".to_string()))
         );
     }
 
