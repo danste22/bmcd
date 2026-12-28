@@ -22,8 +22,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   [BMC-Firmware#312](https://github.com/excavador-turing/BMC-Firmware/issues/312)).
   Thank you.
   - bmcd rewrites the `/etc/network/interfaces` it wrote earlier when it
-    starts, so the fix works from the next boot after that. The first boot of an
-    updated board still reads the old file.
+    starts, and the new `bmcd --rewrite-interfaces` does it before the network
+    starts. A firmware that runs that at boot also covers the first boot after
+    an update. A file written by hand is never touched.
 
 ## [2.59.0] — 2026-12-28
 

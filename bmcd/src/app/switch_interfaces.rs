@@ -31,7 +31,8 @@ use crate::app::switch_applier::{
     BOND_XMIT_HASH_POLICY,
 };
 use crate::app::switch_document::{PortId, Preset, SecondUplink, SwitchDocument};
-use crate::utils::write_durably;
+use crate::utils::{write_durably, write_durably_with_mode};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -316,6 +317,67 @@ pub fn write_interfaces_with(
     Ok(true)
 }
 
+/// `bmcd --rewrite-interfaces`: before the network starts, write a file an
+/// earlier bmcd wrote the way this one writes it. The first boot of an updated
+/// board would otherwise bring the network up from the old lines. Returns the
+/// line to log, if there is anything to say.
+///
+/// The wording changes, never what the file says. It is rewritten only when
+/// bmcd wrote it, its address can be read, and the switch document in its
+/// header is the one saved in `switch.json`. When the two differ (a confirm cut
+/// short, a hand edit), the file is left as it is and the daemon sorts it out
+/// once the network is up: see `boot_apply`. A trial is never read: it lives in
+/// `/run`, which is empty at boot.
+pub fn rewrite_before_network(
+    interfaces: &Path,
+    switch_config: &Path,
+    bond_executor: bool,
+) -> Option<String> {
+    let file = interfaces.display();
+    let left = |why: String| Some(format!("{file} left as it is: {why}"));
+    let contents = match std::fs::read_to_string(interfaces) {
+        Ok(contents) => contents,
+        Err(e) => return left(format!("cannot read it: {e}")),
+    };
+    let parsed = parse(&contents);
+    if !parsed.ours {
+        return None;
+    }
+    // No header, no switch lines: nothing here runs in the wrong order.
+    let header = switch_from_header(&contents)?;
+    let Some(address) = parsed.document else {
+        return left("its address cannot be read".to_string());
+    };
+    let saved = match std::fs::read(switch_config) {
+        Ok(raw) => SwitchDocument::from_json_slice(&raw),
+        // A board where no switch change was ever confirmed.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !header.vlan_filtering => {
+            return None
+        }
+        Err(e) => return left(format!("cannot read {}: {e}", switch_config.display())),
+    };
+    let Some(saved) = saved else {
+        return left(format!("{} is not readable", switch_config.display()));
+    };
+    if saved != header {
+        return left(format!(
+            "its switch header and {} differ",
+            switch_config.display()
+        ));
+    }
+    let wanted = render_with(&address, &saved, bond_executor);
+    if wanted == contents {
+        return None;
+    }
+    let mode = std::fs::metadata(interfaces)
+        .ok()
+        .map(|meta| meta.permissions().mode() & 0o7777);
+    match write_durably_with_mode(interfaces, wanted.as_bytes(), mode) {
+        Ok(()) => Some(format!("{file} rewritten before the network starts")),
+        Err(e) => left(format!("cannot write it: {e}")),
+    }
+}
+
 fn shell_join(command: &Command) -> String {
     command
         .iter()
@@ -578,6 +640,175 @@ mod tests {
             )),
             "{text}"
         );
+    }
+
+    // ---- before the network ------------------------------------------------
+
+    /// What an earlier version wrote: the switch lines as `post-up`.
+    fn post_up(address: &AddressDocument, switch: &SwitchDocument) -> String {
+        let new = render_with(address, switch, true);
+        let mut old: String = new
+            .lines()
+            .filter(|l| !l.starts_with("  pre-up "))
+            .filter(|l| !l.starts_with("  post-up ip link set dev br0"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        for command in layout_plan(&boot_baseline(switch), switch) {
+            let tolerated = if is_best_effort(&command) {
+                " || true"
+            } else {
+                ""
+            };
+            old.push_str(&format!("  post-up {}{tolerated}\n", shell_join(&command)));
+        }
+        old
+    }
+
+    /// An `interfaces` file and a `switch.json` as a board holds them.
+    struct Board {
+        dir: tempfile::TempDir,
+    }
+
+    impl Board {
+        fn new(interfaces: &str, saved: Option<&SwitchDocument>) -> Self {
+            let dir = tempfile::TempDir::with_prefix("switch-rewrite").expect("temp dir");
+            std::fs::write(dir.path().join("interfaces"), interfaces).unwrap();
+            if let Some(saved) = saved {
+                let bytes = serde_json::to_vec_pretty(saved).unwrap();
+                std::fs::write(dir.path().join("switch.json"), bytes).unwrap();
+            }
+            Board { dir }
+        }
+
+        fn rewrite(&self) -> Option<String> {
+            rewrite_before_network(
+                &self.dir.path().join("interfaces"),
+                &self.dir.path().join("switch.json"),
+                true,
+            )
+        }
+
+        fn interfaces(&self) -> String {
+            std::fs::read_to_string(self.dir.path().join("interfaces")).unwrap()
+        }
+
+        fn names(&self) -> Vec<String> {
+            let mut names: Vec<_> = std::fs::read_dir(self.dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    fn fixed_address() -> AddressDocument {
+        AddressDocument::Static(crate::app::address_document::StaticAddress {
+            address: "10.0.0.5".parse().unwrap(),
+            prefix: 24,
+            gateway: Some("10.0.0.1".parse().unwrap()),
+            dns: vec!["10.0.0.1".parse().unwrap()],
+            search: Some("lan".to_string()),
+        })
+    }
+
+    #[test]
+    fn an_old_file_is_rewritten_before_the_network_starts() {
+        for switch in [
+            Preset::Split.expand(),
+            trunk(SecondUplink::Redundant),
+            trunk(SecondUplink::Lag),
+            trunk(SecondUplink::ActiveBackup),
+        ] {
+            for address in [AddressDocument::Dhcp, fixed_address()] {
+                let old = post_up(&address, &switch);
+                assert!(old.contains("  post-up bridge vlan"), "{old}");
+                let board = Board::new(&old, Some(&switch));
+                let said = board.rewrite().expect("says so");
+                assert!(said.contains("rewritten"), "{said}");
+                assert_eq!(board.interfaces(), render_with(&address, &switch, true));
+                assert_eq!(board.names(), ["interfaces", "switch.json"]);
+                // The second boot has nothing to do.
+                assert_eq!(board.rewrite(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn the_rewrite_keeps_the_files_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let switch = Preset::Split.expand();
+        let board = Board::new(&post_up(&AddressDocument::Dhcp, &switch), Some(&switch));
+        let path = board.dir.path().join("interfaces");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        board.rewrite().expect("rewritten");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o600);
+    }
+
+    /// A file that is not certainly this daemon's, or that does not agree with
+    /// the saved switch document, stays byte for byte.
+    #[test]
+    fn anything_doubtful_leaves_the_file_as_it_is() {
+        let switch = Preset::Split.expand();
+        let other = trunk(SecondUplink::Off);
+        let old = post_up(&AddressDocument::Dhcp, &switch);
+        let hand = old.replacen(MARKER, "# mine", 1);
+        let stock = "auto br0\niface br0 inet dhcp\n  bridge-ports node1 ge0\n";
+        let no_header: String = old
+            .lines()
+            .filter(|l| !l.starts_with(SWITCH_HEADER_PREFIX))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let no_address = old.replace("iface br0 inet dhcp", "iface br0 inet manual");
+        for (case, interfaces, saved) in [
+            ("hand-written", hand.as_str(), Some(&switch)),
+            ("stock", stock, Some(&switch)),
+            ("no header", no_header.as_str(), Some(&switch)),
+            ("address unreadable", no_address.as_str(), Some(&switch)),
+            ("switch.json differs", old.as_str(), Some(&other)),
+            ("switch.json missing", old.as_str(), None),
+        ] {
+            let board = Board::new(interfaces, saved);
+            let said = board.rewrite();
+            assert_eq!(board.interfaces(), interfaces, "{case}: {said:?}");
+            assert!(
+                !said.is_some_and(|s| s.contains("rewritten")),
+                "{case}: said it wrote"
+            );
+        }
+    }
+
+    #[test]
+    fn a_corrupt_switch_json_leaves_the_file_and_says_why() {
+        let switch = Preset::Split.expand();
+        let old = post_up(&AddressDocument::Dhcp, &switch);
+        let board = Board::new(&old, None);
+        std::fs::write(board.dir.path().join("switch.json"), "{\"vlan_").unwrap();
+        let said = board.rewrite().expect("says so");
+        assert!(said.contains("left as it is"), "{said}");
+        assert_eq!(board.interfaces(), old);
+    }
+
+    #[test]
+    fn a_failed_write_leaves_the_old_file() {
+        let switch = Preset::Split.expand();
+        let old = post_up(&AddressDocument::Dhcp, &switch);
+        let board = Board::new(&old, Some(&switch));
+        // A directory where the temp file goes stops the write, for root too.
+        std::fs::create_dir(board.dir.path().join("interfaces.tmp")).unwrap();
+        let said = board.rewrite().expect("says so");
+        assert!(said.contains("cannot write it"), "{said}");
+        assert_eq!(board.interfaces(), old);
+    }
+
+    #[test]
+    fn a_missing_file_is_not_created() {
+        let board = Board::new("", None);
+        std::fs::remove_file(board.dir.path().join("interfaces")).unwrap();
+        let said = board.rewrite().expect("says so");
+        assert!(said.contains("cannot read it"), "{said}");
+        assert!(board.names().is_empty());
     }
 
     #[test]
