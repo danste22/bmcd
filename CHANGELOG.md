@@ -10,6 +10,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **The BMC can send its logs to an OpenTelemetry collector, or to
+  VictoriaLogs directly**, over OTLP/HTTP. It sends the daemon's own log lines
+  and the kernel's messages. It is off until you turn it on:
+  `PUT /api/bmc/otlp` with `"enabled": true` and the full URL (`endpoint`), for
+  example `http://collector.example.com:4318/v1/logs` or
+  `http://logs.example.com:9428/insert/opentelemetry/v1/logs`.
+  `POST /api/bmc/otlp/test` sends one test record and tells you the outcome.
+  - You can give a CA certificate and request headers, for example
+    `Authorization`. The board never shows the header values again, and a
+    settings backup leaves them out.
+  - Records wait in a small queue in memory. When the server is away for long,
+    the oldest are dropped and counted.
+  - After the daemon restarts, the kernel messages still in the kernel's buffer
+    are sent again.
+
+  For the idea
+  [BMC-Firmware#22](https://github.com/excavador-turing/BMC-Firmware/discussions/22).
+
 ## [2.59.1] — 2026-12-28
 
 ### Fixed

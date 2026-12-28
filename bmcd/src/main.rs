@@ -108,6 +108,10 @@ async fn main() -> anyhow::Result<()> {
         .into();
     let config = Config::load(&config_path).context("Error parsing config file")?;
     let _logger_lifetime = init_logger(&config.log);
+    // Log export over OTLP, off unless it is set up. Started first, so that
+    // what follows is in it.
+    let otlp = Data::new(app::otlp::service::OtlpService::system());
+    let otlp_api = otlp.clone();
 
     let (tls, served_certificate) = load_tls_config(&config.tls)?;
     // Resolved ONCE, here, so the authenticator and the /access page cannot
@@ -281,6 +285,7 @@ async fn main() -> anyhow::Result<()> {
                         .app_data(switch.clone())
                         .app_data(address.clone())
                         .app_data(storage.clone())
+                        .app_data(otlp_api.clone())
                         // `Data::from` the Arc, not `Data::new`: the handlers extract
                         // `Data<LinuxAuthenticator>`, and `Data::new(arc)` would register a
                         // `Data<Arc<LinuxAuthenticator>>`, which actix answers with a bare 500.
@@ -301,7 +306,8 @@ async fn main() -> anyhow::Result<()> {
                         .configure(crate::api::tls::config)
                         .configure(crate::api::network::config)
                         .configure(crate::api::address::config)
-                        .configure(crate::api::storage::config),
+                        .configure(crate::api::storage::config)
+                        .configure(crate::api::otlp::config),
                 )
                 // The web UI. Must be the last item; see `web_ui` for what the
                 // browser may cache.
@@ -397,6 +403,7 @@ async fn main() -> anyhow::Result<()> {
     // run server(s)
     join_all(futures).await;
     tracing::info!("exiting {}", env!("CARGO_PKG_NAME"));
+    otlp.shutdown().await;
     Ok(())
 }
 
@@ -477,6 +484,7 @@ fn init_logger(log_config: &Log) -> WorkerGuard {
     tracing_subscriber::registry()
         .with(layers)
         .with(audit_layer)
+        .with(app::otlp::layer(&log_config.directive))
         .init();
 
     tracing::info!("Turing Pi 2 BMC Daemon v{}", env!("CARGO_PKG_VERSION"));
