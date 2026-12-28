@@ -31,6 +31,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Refusals collapse with the action in the key. An added SSH key logs its
   fingerprint, never the key. One `Audit` is shared by both workers.
   A refused serial websocket handshake is logged.
+- **Unknown refusal actions collapse as `other`.** A made-up `type=` no
+  longer writes its own line. A full collapse list writes the dropped
+  count first. A body that is too large, or that breaks off, leaves an
+  audit line. A collector change names `enable` with the host, port and
+  protocol.
 
 ## [2.60.0] — 2026-12-29
 
