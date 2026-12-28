@@ -162,18 +162,13 @@ where
             // gateway vouching for a person says nothing about whether this
             // board has been set up.
             request.extensions_mut().insert(Actor::User {
-                name: name.clone(),
+                name,
                 scheme: "mtls",
             });
             if !self
                 .factory
                 .permits(request.request().method(), routed_path(&request))
             {
-                tracing::warn!(
-                    "refused {} for {}: this board is still on its factory password",
-                    routed_path(&request),
-                    name
-                );
                 return Box::pin(std::future::ready(Ok(factory_password_response(
                     request.request(),
                 ))));
@@ -270,10 +265,6 @@ where
                     // can name who was refused.
                     request.extensions_mut().insert(actor);
                     if !factory.permits(request.request().method(), routed_path(&request)) {
-                        tracing::warn!(
-                            "refused {}: this board is still on its factory password",
-                            routed_path(&request)
-                        );
                         return Ok(factory_password_response(request.request()));
                     }
                     service
@@ -589,13 +580,16 @@ fn policy_refusal<B>(
     let authorization = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok());
+    // Debug only: each refusal below is already an audit or a read error line,
+    // and those are joined. A line per request here would let a caller without
+    // a login fill the log.
     let refuse = |response: HttpResponse| {
         Some(ServiceResponse::new(http.clone(), response).map_into_right_body())
     };
 
     if request_policy::is_percent_encoded(raw_path) {
         // A stranger chooses the path, so only so much of it is logged.
-        tracing::warn!("refused {method} {raw_path:.256}: the path is percent-encoded");
+        tracing::debug!("refused {method} {raw_path:.256}: the path is percent-encoded");
         return refuse(
             HttpResponse::BadRequest().body("the path of an API request is not percent-encoded"),
         );
@@ -605,14 +599,14 @@ fn policy_refusal<B>(
     // The serial console reads and writes a node's UART: another site may
     // not open it, with a credential the browser attached by itself or not.
     if is_websocket_handshake(request.head()) && request_policy::is_cross_site_handshake(headers) {
-        tracing::warn!("refused a cross-site WebSocket handshake on {path:.256}");
+        tracing::debug!("refused a cross-site WebSocket handshake on {path:.256}");
         return refuse(
             HttpResponse::Forbidden().body("a WebSocket opened from another site is refused"),
         );
     }
     let state_change = request_policy::is_state_change(method, path, query);
     if state_change && request_policy::is_cross_site(headers) {
-        tracing::warn!("refused a cross-site {method} {path:.256}");
+        tracing::debug!("refused a cross-site {method} {path:.256}");
         return refuse(
             HttpResponse::Forbidden().body("a state change from another site is refused"),
         );
