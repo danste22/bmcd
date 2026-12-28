@@ -18,6 +18,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   popup. A login body that cannot be read or parsed is 400 with a fixed
   text. 403 stays for the factory-password gate and for a cross-site
   refusal. A ban is still 429.
+  By danste22 ([@danste22](https://github.com/danste22),
+  [#146](https://github.com/excavador-turing/bmcd/pull/146)). Thank you.
+  - A script that looks for 403 after a failed login must now accept 401, and
+    400 for a body that the board cannot read.
+  - `tpi` 3.4.0 and older prints "Unexpected status code 401" when the password
+    is wrong. Newer versions print the reason.
+- The examples in the API reference and in the tests use neutral names and
+  addresses.
 
 ## [2.58.0] — 2026-12-27
 
@@ -2462,7 +2470,7 @@ request to 9110. The on-board `tpi` is the only remaining user of the bypass.
   board with no syslogd keeps the file copy and says so once on startup.
 
   Verified against the board's own BusyBox syslogd, which renders the datagram
-  as `Sep  9 14:57:06 hive-bmc authpriv.info bmcd[4242]: …`.
+  as `Sep  9 14:57:06 my-board authpriv.info bmcd[4242]: …`.
 
 ### Changed
 
