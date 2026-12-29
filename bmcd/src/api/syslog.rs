@@ -115,12 +115,39 @@ async fn put_syslog(
 
     let collector = collector.get_ref().clone();
     let delay = collector.restart_delay();
-    tokio::spawn(async move {
-        tokio::time::sleep(delay).await;
-        let _ = web::block(move || collector.restart()).await;
-    });
+    // Arm the restart before the answer leaves. If the client cuts the
+    // connection after the store, Drop still starts it.
+    let mut restart = RestartAfterStore {
+        collector: Some(collector),
+        delay,
+    };
+    restart.schedule();
 
     HttpResponse::Ok().json(settings)
+}
+
+struct RestartAfterStore {
+    collector: Option<Collector>,
+    delay: std::time::Duration,
+}
+
+impl RestartAfterStore {
+    fn schedule(&mut self) {
+        let Some(collector) = self.collector.take() else {
+            return;
+        };
+        let delay = self.delay;
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = web::block(move || collector.restart()).await;
+        });
+    }
+}
+
+impl Drop for RestartAfterStore {
+    fn drop(&mut self) {
+        self.schedule();
+    }
 }
 
 #[cfg(test)]

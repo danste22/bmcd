@@ -34,6 +34,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   protocol on the audit line. Importing a saved configuration applies the
   collector and writes that same line with the user and the address, but only
   when the collector changed. rsyslog is then restarted one second later too.
+  The queue holds 10000 lines. Forwarded lines use RFC 5424, so they carry
+  the year and the time zone.
 
 ### Fixed
 
@@ -43,6 +45,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   reported as a bad collector file. `GET` and `PUT /api/bmc/syslog` then
   answered 400, and the interface hid the Collector card. The check now
   creates `/run/rsyslog` before it runs.
+- **A backup with no collector leaves the target collector alone.** Export
+  omits `syslog` when the host is empty, as it already omits an empty NTP
+  list.
+- **A refused hand-set `-R` no longer locks the collector API.** `GET` and
+  `PUT` use the defaults, and a later `PUT` can set a collector. The old
+  defaults file is left as it is.
+- **A cut collector change still restarts rsyslog.** The restart is armed
+  as soon as the settings are stored.
 
 ## [2.60.0] — 2026-12-29
 

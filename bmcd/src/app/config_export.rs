@@ -153,7 +153,9 @@ pub async fn export(bmc: &BmcApplication) -> ConfigExport {
         // own default alone rather than clear it.
         ntp_servers: (!ntp.servers.is_empty()).then_some(ntp.servers),
         firmware_sources: Some(sources),
-        syslog,
+        // An empty host is the shipped default. Exporting it would turn the
+        // collector off on the board that restores this file.
+        syslog: syslog.filter(|settings| !settings.host.is_empty()),
         nodes,
     }
 }
@@ -472,6 +474,31 @@ mod tests {
         assert!(node_id(4).is_some());
         assert!(node_id(0).is_none());
         assert!(node_id(5).is_none());
+    }
+
+    #[test]
+    fn an_empty_collector_is_left_out_of_the_export() {
+        let settings = crate::app::syslog::Settings::default();
+        assert!(settings.host.is_empty());
+        let exported = Some(settings).filter(|s| !s.host.is_empty());
+        assert!(exported.is_none());
+
+        let json = serde_json::to_value(ConfigExport {
+            format_version: FORMAT_VERSION,
+            exported_at: "2026-12-29T00:00:00Z".into(),
+            exported_from: ExportOrigin {
+                hostname: None,
+                board_serial: None,
+                firmware: None,
+            },
+            hostname: None,
+            ntp_servers: None,
+            firmware_sources: None,
+            syslog: exported,
+            nodes: None,
+        })
+        .unwrap();
+        assert!(json.get("syslog").is_none(), "{json}");
     }
 
     #[test]

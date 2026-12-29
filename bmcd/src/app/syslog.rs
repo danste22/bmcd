@@ -60,7 +60,8 @@ const WORK_DIR: &str = "/run/rsyslog";
 pub const RESTART_DELAY: Duration = Duration::from_secs(1);
 
 /// In-memory queue, in messages. The same cap the firmware import uses.
-const QUEUE_SIZE: u32 = 1000;
+/// 10000 kept a minute of lines when the collector was away, for about 5 MB.
+const QUEUE_SIZE: u32 = 10000;
 
 /// How long rsyslog waits before it tries a lost collector again, in seconds.
 /// The wait grows with each failure. rsyslog's own limits, 30 seconds and half
@@ -221,12 +222,24 @@ impl Collector {
     }
 
     fn import_hand_set(&self) -> Result<Settings, Error> {
-        let Some(imported) = read_hand_set(&self.syslogd_defaults)? else {
-            return Ok(Settings::default());
+        let imported = match read_hand_set(&self.syslogd_defaults) {
+            Ok(Some(imported)) => imported,
+            Ok(None) => return Ok(Settings::default()),
+            Err(e) => {
+                // A -R this API refuses must not lock GET and PUT for ever.
+                tracing::warn!(
+                    "cannot import a collector from {}: {e}",
+                    self.syslogd_defaults.display()
+                );
+                return Ok(Settings::default());
+            }
         };
         // Persist so the next read does not depend on the old defaults file,
         // and so rsyslog has a drop-in. The defaults file is not written.
-        self.persist(&imported)?;
+        if let Err(e) = self.persist(&imported) {
+            tracing::warn!("cannot keep a hand-set collector: {e}");
+            return Ok(Settings::default());
+        }
         Ok(imported)
     }
 
@@ -404,6 +417,7 @@ pub fn render(settings: &Settings) -> String {
          \ttarget=\"{target}\"\n\
          \tport=\"{}\"\n\
          \tprotocol=\"{}\"\n\
+         \ttemplate=\"RSYSLOG_SyslogProtocol23Format\"\n\
          \tqueue.type=\"linkedList\"\n\
          \tqueue.size=\"{QUEUE_SIZE}\"\n\
          \tqueue.timeoutEnqueue=\"0\"\n\
@@ -698,7 +712,11 @@ mod tests {
         assert!(rendered.contains("port=\"1514\""), "{rendered}");
         assert!(rendered.contains("protocol=\"tcp\""), "{rendered}");
         assert!(rendered.contains("queue.type=\"linkedList\""), "{rendered}");
-        assert!(rendered.contains("queue.size=\"1000\""), "{rendered}");
+        assert!(rendered.contains("queue.size=\"10000\""), "{rendered}");
+        assert!(
+            rendered.contains("template=\"RSYSLOG_SyslogProtocol23Format\""),
+            "{rendered}"
+        );
         assert!(
             rendered.contains("queue.timeoutEnqueue=\"0\""),
             "{rendered}"
@@ -879,6 +897,32 @@ mod tests {
         // A second call leaves the directory in place.
         ensure_work_dir(&work).unwrap();
         assert!(work.is_dir());
+    }
+
+    #[test]
+    fn a_refused_hand_set_r_falls_back_to_the_defaults() {
+        let dir = tempfile::TempDir::with_prefix("collector-bad-import").unwrap();
+        let collector = collector(dir.path());
+        fs::write(
+            &collector.syslogd_defaults,
+            "SYSLOGD_ARGS=\"-R log_server:514\"\n",
+        )
+        .unwrap();
+
+        let settings = collector.load().expect("defaults");
+        assert_eq!(settings, Settings::default());
+        collector
+            .store(Proposal {
+                enable: true,
+                host: Some("logs.example".into()),
+                port: None,
+                protocol: None,
+            })
+            .expect("store after a refused -R");
+        let stored = collector.load().expect("stored");
+        assert_eq!(stored.host, "logs.example");
+        let defaults = fs::read_to_string(&collector.syslogd_defaults).unwrap();
+        assert!(defaults.contains("log_server"), "{defaults}");
     }
 
     #[test]
