@@ -12,6 +12,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **The BMC can send its logs to an OpenTelemetry collector, or to
+  VictoriaLogs directly**, over OTLP/HTTP. It sends the daemon's own log lines
+  and the kernel's messages. It is off until you turn it on:
+  `PUT /api/bmc/otlp` with `"enabled": true` and the full URL (`endpoint`), for
+  example `http://collector.example.com:4318/v1/logs` or
+  `http://logs.example.com:9428/insert/opentelemetry/v1/logs`.
+  `POST /api/bmc/otlp/test` sends one test record and tells you the outcome.
+  - You can give a CA certificate and request headers, for example
+    `Authorization`. The board never shows the header values again, and a
+    settings backup leaves them out.
+  - When the server does not answer, the board tries again about once a minute.
+    Records wait in a small queue in memory. When the server is away for long,
+    the oldest are dropped and counted; audit lines are dropped last.
+  - Put secrets in the headers, not in the URL: the URL is shown and is part of
+    a settings backup.
+
+  For the idea
+  [BMC-Firmware#22](https://github.com/excavador-turing/BMC-Firmware/discussions/22).
 - **You can add an ECDSA 384 SSH key** (`ecdsa-sha2-nistp384`). Such a key logs
   in only on a firmware whose SSH server accepts it too. ECDSA 521 keys are
   still not accepted.
