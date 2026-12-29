@@ -22,13 +22,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - You can give a CA certificate and request headers, for example
     `Authorization`. The board never shows the header values again, and a
     settings backup leaves them out.
-  - Records wait in a small queue in memory. When the server is away for long,
+  - When the server does not answer, the board tries again about once a minute.
+    Records wait in a small queue in memory. When the server is away for long,
     the oldest are dropped and counted; audit lines are dropped last.
   - Put secrets in the headers, not in the URL: the URL is shown and is part of
     a settings backup.
 
   For the idea
   [BMC-Firmware#22](https://github.com/excavador-turing/BMC-Firmware/discussions/22).
+- **You can add an ECDSA 384 SSH key** (`ecdsa-sha2-nistp384`). Such a key logs
+  in only on a firmware whose SSH server accepts it too. ECDSA 521 keys are
+  still not accepted.
 
 ## [2.59.1] — 2026-12-28
 

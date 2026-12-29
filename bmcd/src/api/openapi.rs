@@ -590,7 +590,7 @@ fn access_paths() -> Vec<(String, Value)> {
                     "operationId": "addSshKey",
                     "description": "One public key line, without options: ssh-ed25519, ssh-rsa (2048 \
                                     to 16384 bits), ecdsa-sha2-nistp256, \
-                                    sk-ssh-ed25519@openssh.com or \
+                                    ecdsa-sha2-nistp384, sk-ssh-ed25519@openssh.com or \
                                     sk-ecdsa-sha2-nistp256@openssh.com. A private key, a \
                                     certificate, DSA and a second line are refused with 400. The \
                                     comment is at most 256 bytes, the request at most 16 KiB, the \
