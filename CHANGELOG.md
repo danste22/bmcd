@@ -10,6 +10,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **You can add an ECDSA 384 SSH key** (`ecdsa-sha2-nistp384`). Such a key logs
+  in only on a firmware whose SSH server accepts it too. ECDSA 521 keys are
+  still not accepted.
+
 ## [2.59.1] — 2026-12-28
 
 ### Fixed
