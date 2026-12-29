@@ -48,6 +48,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Refusals collapse with the action in the key. An added SSH key logs its
   fingerprint, never the key. One `Audit` is shared by both workers.
   A refused serial websocket handshake is logged.
+- **A body before login has the login limits.** A login body over 4 KiB
+  is 413. Every buffered body that does not finish in 5 seconds is 408.
+  A caller without a password can no longer hold memory by stopping in
+  the middle of a request.
+- **A cut request still writes the audit line.** The handler and the
+  line run in a task of their own, so a client that leaves in the middle
+  of a change still leaves the line.
 - **Unknown refusal actions collapse as `other`.** A made-up `type=` no
   longer writes its own line. A full collapse list writes the dropped
   count first. A body that is too large, or that breaks off, leaves an

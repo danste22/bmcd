@@ -48,6 +48,13 @@ const COLLAPSE_CAP: usize = 256;
 /// Bodies larger than this are not read for a value. Uploads are skipped
 /// before this is asked.
 const BODY_CAP: usize = 64 * 1024;
+/// Login already refuses a body over 4 KiB. The audit read sits in front of
+/// that check, so it has to use the same cap.
+const LOGIN_BODY_CAP: usize = 4 * 1024;
+/// Login already waits at most 5 seconds for its body. Every other buffered
+/// body gets the same wait, or a caller without a password can hold memory
+/// by stopping in the middle of a request.
+const BODY_WAIT: Duration = Duration::from_secs(5);
 /// Longest value written on a line, after escaping.
 const VALUE_CAP: usize = 128;
 
@@ -601,80 +608,140 @@ where
 
     actix_web::dev::forward_ready!(service);
 
-    fn call(&self, mut request: ServiceRequest) -> Self::Future {
+    fn call(&self, request: ServiceRequest) -> Self::Future {
         let service = self.service.clone();
         let state = self.state.clone();
         Box::pin(async move {
-            let method = request.method().clone();
-            let path = request.path().to_string();
-            let query = request.query_string().to_string();
-            let content_type = request
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string();
-
-            let body = if should_buffer(&method, &path, request.headers()) {
-                match buffer_payload(&mut request).await {
-                    Ok(body) => body,
-                    Err(BufferError::TooLarge) => {
-                        observe(
-                            &state,
-                            request.request(),
-                            &method,
-                            &path,
-                            &query,
-                            None,
-                            &content_type,
-                            StatusCode::PAYLOAD_TOO_LARGE,
-                        );
-                        return Ok(request
-                            .into_response(
-                                HttpResponse::PayloadTooLarge().body("the request is too large"),
-                            )
-                            .map_into_right_body());
-                    }
-                    Err(BufferError::Read(err)) => {
-                        observe(
-                            &state,
-                            request.request(),
-                            &method,
-                            &path,
-                            &query,
-                            None,
-                            &content_type,
-                            StatusCode::BAD_REQUEST,
-                        );
-                        return Err(err);
-                    }
-                }
-            } else {
-                None
-            };
-
-            let response = service.call(request).await?;
-            observe(
-                &state,
-                response.request(),
-                &method,
-                &path,
-                &query,
-                body.as_deref(),
-                &content_type,
-                response.status(),
-            );
-            Ok(response.map_into_left_body())
+            // The client can cut the connection while the handler is still
+            // running. The change, the audit line and a collector restart
+            // then still have to happen, so they run in a task of their own.
+            let handle = actix_web::rt::spawn(handle_request(service, state, request));
+            match handle.await {
+                Ok(result) => result,
+                Err(_) => Err(actix_web::error::ErrorInternalServerError(
+                    "the request did not complete",
+                )),
+            }
         })
     }
 }
 
+async fn handle_request<S, B>(
+    service: Rc<S>,
+    state: Arc<Mutex<AuditState>>,
+    mut request: ServiceRequest,
+) -> Result<ServiceResponse<EitherBody<B>>, Error>
+where
+    S: Service<ServiceRequest, Response = ServiceResponse<B>, Error = Error> + 'static,
+    S::Future: 'static,
+    B: MessageBody + 'static,
+{
+    let method = request.method().clone();
+    let path = request.path().to_string();
+    let query = request.query_string().to_string();
+    let content_type = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
+    let body = if should_buffer(&method, &path, request.headers()) {
+        match buffer_payload(&mut request, body_cap(&path)).await {
+            Ok(body) => body,
+            Err(BufferError::TooLarge) => {
+                observe(
+                    &state,
+                    request.request(),
+                    &method,
+                    &path,
+                    &query,
+                    None,
+                    &content_type,
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                );
+                return Ok(request
+                    .into_response(HttpResponse::PayloadTooLarge().body("the request is too large"))
+                    .map_into_right_body());
+            }
+            Err(BufferError::Timeout) => {
+                observe(
+                    &state,
+                    request.request(),
+                    &method,
+                    &path,
+                    &query,
+                    None,
+                    &content_type,
+                    StatusCode::REQUEST_TIMEOUT,
+                );
+                return Ok(request
+                    .into_response(HttpResponse::RequestTimeout().body("the request timed out"))
+                    .map_into_right_body());
+            }
+            Err(BufferError::Read(err)) => {
+                observe(
+                    &state,
+                    request.request(),
+                    &method,
+                    &path,
+                    &query,
+                    None,
+                    &content_type,
+                    StatusCode::BAD_REQUEST,
+                );
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+
+    let response = service.call(request).await?;
+    observe(
+        &state,
+        response.request(),
+        &method,
+        &path,
+        &query,
+        body.as_deref(),
+        &content_type,
+        response.status(),
+    );
+    Ok(response.map_into_left_body())
+}
+
 enum BufferError {
     TooLarge,
+    Timeout,
     Read(Error),
 }
 
-async fn buffer_payload(request: &mut ServiceRequest) -> Result<Option<Vec<u8>>, BufferError> {
+fn body_cap(path: &str) -> usize {
+    if path == "/api/bmc/authenticate" {
+        LOGIN_BODY_CAP
+    } else {
+        BODY_CAP
+    }
+}
+
+async fn buffer_payload(
+    request: &mut ServiceRequest,
+    cap: usize,
+) -> Result<Option<Vec<u8>>, BufferError> {
+    match tokio::time::timeout(BODY_WAIT, read_payload(request, cap)).await {
+        Ok(result) => result,
+        Err(_) => {
+            request.set_payload(bytes::Bytes::new().into());
+            Err(BufferError::Timeout)
+        }
+    }
+}
+
+async fn read_payload(
+    request: &mut ServiceRequest,
+    cap: usize,
+) -> Result<Option<Vec<u8>>, BufferError> {
     let mut payload = request.take_payload();
     let mut buf = Vec::new();
     while let Some(chunk) = payload.next().await {
@@ -686,7 +753,7 @@ async fn buffer_payload(request: &mut ServiceRequest) -> Result<Option<Vec<u8>>,
                 return Err(BufferError::Read(err.into()));
             }
         };
-        if buf.len().saturating_add(chunk.len()) > BODY_CAP {
+        if buf.len().saturating_add(chunk.len()) > cap {
             // Stop at the cap. Do not keep the body, and do not pass a
             // truncated body to the handler.
             buf.clear();
@@ -1058,6 +1125,13 @@ mod tests {
                     .route(
                         "/syslog",
                         web::put().to(|| async { HttpResponse::Ok().finish() }),
+                    )
+                    .route(
+                        "/slow",
+                        web::post().to(|| async {
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            HttpResponse::NoContent().finish()
+                        }),
                     )
                     .route("/serial/status", web::post().to(HttpResponse::Ok))
                     .route("/network/switch/validate", web::post().to(HttpResponse::Ok))
@@ -2033,6 +2107,100 @@ mod tests {
         assert!(log.contains("action=power"), "{log}");
         assert!(log.contains("result=400"), "{log}");
         assert!(log.contains("error=bad_request"), "{log}");
+    }
+
+    #[actix_web::test]
+    async fn a_login_body_over_4_kib_is_refused_before_login() {
+        let auth = LinuxAuthenticator::for_audit_tests(
+            [("root".into(), hash_of("a-long-enough-password"))],
+            "/nonexistent/shadow",
+        );
+        let app = app_with(auth).await;
+        let request = TestRequest::post()
+            .uri("/api/bmc/authenticate")
+            .peer_addr("192.0.2.8:9".parse().unwrap())
+            .insert_header(("Content-Type", "application/json"))
+            .set_payload(vec![b'a'; LOGIN_BODY_CAP + 1])
+            .to_request();
+        let (captured, _guard) = capture();
+        let response = call_service(&app, request).await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let log = log_of(&captured);
+        assert!(log.contains("action=login"), "{log}");
+        assert!(log.contains("result=413"), "{log}");
+    }
+
+    #[actix_web::test]
+    async fn a_body_that_does_not_finish_is_refused() {
+        let auth = LinuxAuthenticator::for_audit_tests(
+            [("root".into(), hash_of("a-long-enough-password"))],
+            "/nonexistent/shadow",
+        );
+        let app = app_with(auth).await;
+        let token = login_token(&app, "a-long-enough-password").await;
+
+        let stream =
+            futures::stream::pending::<Result<bytes::Bytes, actix_web::error::PayloadError>>();
+        let request = TestRequest::post()
+            .uri("/api/bmc/power")
+            .peer_addr("192.0.2.8:9".parse().unwrap())
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .insert_header(("Content-Type", "application/json"))
+            .to_request();
+        let payload: std::pin::Pin<
+            Box<
+                dyn futures::Stream<Item = Result<bytes::Bytes, actix_web::error::PayloadError>>
+                    + 'static,
+            >,
+        > = Box::pin(stream);
+        let (request, _) = request.replace_payload(payload.into());
+        let (captured, _guard) = capture();
+        let response = call_service(&app, request).await;
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+
+        let log = log_of(&captured);
+        assert!(log.contains("action=power"), "{log}");
+        assert!(log.contains("result=408"), "{log}");
+        assert!(log.contains("error=timeout"), "{log}");
+    }
+
+    #[actix_web::test]
+    async fn a_cut_request_still_writes_the_audit_line() {
+        let auth = LinuxAuthenticator::for_audit_tests(
+            [("root".into(), hash_of("a-long-enough-password"))],
+            "/nonexistent/shadow",
+        );
+        let app = app_with(auth).await;
+        let token = login_token(&app, "a-long-enough-password").await;
+        let (captured, _guard) = capture();
+
+        let request = TestRequest::post()
+            .uri("/api/bmc/slow")
+            .peer_addr("192.0.2.8:9".parse().unwrap())
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .insert_header(("Content-Type", "application/json"))
+            .set_payload("{}")
+            .to_request();
+        {
+            let call = call_service(&app, request);
+            tokio::pin!(call);
+            tokio::select! {
+                _ = &mut call => panic!("the slow handler finished before the cut"),
+                _ = tokio::time::sleep(Duration::from_millis(40)) => {}
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let log = log_of(&captured);
+        assert!(
+            log.contains("action=slow") || log.contains("path=/api/bmc/slow"),
+            "{log}"
+        );
+        assert!(
+            log.contains("result=ok") || log.contains("result=204"),
+            "{log}"
+        );
     }
 
     #[actix_web::test]
