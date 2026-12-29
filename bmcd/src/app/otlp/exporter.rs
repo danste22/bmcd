@@ -221,9 +221,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_wait_grows_to_five_minutes_and_obeys_retry_after() {
-        let (first, max) = (Duration::from_secs(5), Duration::from_secs(300));
-        for (failures, full) in [(1, 5), (2, 10), (7, 300), (1000, 300)] {
+    fn the_wait_grows_to_one_minute_and_obeys_retry_after() {
+        let timing = crate::app::otlp::service::Timing::default();
+        let (first, max) = (timing.backoff_first, timing.backoff_max);
+        for (failures, full) in [(1, 5), (2, 10), (4, 40), (5, 60), (1000, 60)] {
             let wait = backoff(first, max, failures, None);
             let full = Duration::from_secs(full);
             assert!(wait >= full / 2 && wait <= full, "{failures}: {wait:?}");

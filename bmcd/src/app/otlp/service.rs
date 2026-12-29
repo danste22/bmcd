@@ -68,7 +68,7 @@ impl Default for Timing {
         Timing {
             flush: Duration::from_secs(5),
             backoff_first: Duration::from_secs(5),
-            backoff_max: Duration::from_secs(300),
+            backoff_max: Duration::from_secs(60),
             request: TIMEOUT,
             lookup: system_lookup,
             stop_signals: &[nix::libc::SIGTERM, nix::libc::SIGINT, nix::libc::SIGQUIT],
