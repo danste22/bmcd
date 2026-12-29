@@ -10,6 +10,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.60.0] — 2026-12-29
+
 ### Added
 
 - **The BMC can send its logs to an OpenTelemetry collector, or to
