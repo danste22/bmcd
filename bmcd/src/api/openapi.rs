@@ -45,21 +45,31 @@ fn known_params(alias: &Alias) -> &'static [(&'static str, &'static str)] {
             "refresh",
             "starts a re-poll behind the cached answer. Absent, `0`, `false`, `no` and `off` do not. A bare key, an empty value, `1`, `true`, `yes` and `on` do. Anything else is refused",
         )],
-        ("reset", Method::Post) => &[("node", "1-4")],
+        ("reset", Method::Post) => &[("node", "0-based node, 0 to 3")],
         ("reboot", Method::Post) => &[(
             "fel",
             "boot the recovery image. Absent, `0`, `false`, `no` and `off` reboot normally. A bare key, an empty value, `1`, `true`, `yes` and `on` select it. Anything else is refused",
         )],
         ("usb", Method::Post) => &[
-            ("node", "1-4: which node the bus is routed to"),
-            ("mode", "0 host, 1 device, 2 flash"),
+            ("node", "0-based node, 0 to 3: which node the bus is routed to"),
+            (
+                "mode",
+                "0 host, 1 device, 2 flash, routed to USB-A. 4, 5 and 6 are the same modes routed to the BMC. 3 and 7 are refused",
+            ),
         ],
         ("usb_node1", Method::Post) => &[(
             "alternative_port",
             "routes node 1's USB to the alternative port. Absent, `0`, `false`, `no` and `off` do not. A bare key, an empty value, `1`, `true`, `yes` and `on` do. Anything else is refused",
         )],
-        ("usb_boot", Method::Post) | ("node_to_msd", Method::Post) => &[("node", "1-4")],
-        ("cooling", Method::Post) => &[("device", "as reported by GET /cooling"), ("speed", "a step, 0 to max_speed")],
+        ("usb_boot", Method::Post) | ("node_to_msd", Method::Post) => &[("node", "0-based node, 0 to 3")],
+        ("cooling", Method::Post) => &[
+            ("device", "as reported by GET /cooling"),
+            ("speed", "a step, 0 to max_speed; required unless `mode` is `auto`"),
+            (
+                "mode",
+                "`auto` hands the fan back to the governor and does not read `speed`. `manual` pauses the governor and holds `speed`. Absent writes `speed` and leaves the governor running",
+            ),
+        ],
         ("hostname", Method::Post) => &[("name", "one DNS label: letters, digits, hyphens; no dots")],
         ("ntp", Method::Post) => &[("servers", "comma-separated, in preference order; empty restores the image's pool")],
         ("config", Method::Post) => &[("config", "the exported document; a JSON body that is the document itself is accepted as-is")],
@@ -77,6 +87,34 @@ fn known_params(alias: &Alias) -> &'static [(&'static str, &'static str)] {
             ("node4", "0 or 1"),
         ],
         _ => &[],
+    }
+}
+
+/// Schema for one known parameter. `node` and USB `mode` are integers with
+/// the bounds the daemon enforces; everything else stays a string, as the
+/// handlers still read text.
+fn field_schema(ty: &str, name: &str, description: &str) -> Value {
+    match (ty, name) {
+        (_, "node") => json!({
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 3,
+            "description": description,
+        }),
+        ("usb", "mode") => json!({
+            "type": "integer",
+            "enum": [0, 1, 2, 4, 5, 6],
+            "description": description,
+        }),
+        _ => json!({ "type": "string", "description": description }),
+    }
+}
+
+fn query_schema(ty: &str, name: &str) -> Value {
+    match (ty, name) {
+        (_, "node") => json!({ "type": "integer", "minimum": 0, "maximum": 3 }),
+        ("usb", "mode") => json!({ "type": "integer", "enum": [0, 1, 2, 4, 5, 6] }),
+        _ => json!({ "type": "string" }),
     }
 }
 
@@ -354,8 +392,13 @@ fn retarget(node: Value) -> Value {
 /// `GET` spelling is refused with 405.
 fn flash_path() -> Value {
     let param = |name: &str, description: &str| {
+        let schema = if name == "node" {
+            json!({ "type": "integer", "minimum": 0, "maximum": 3 })
+        } else {
+            json!({ "type": "string" })
+        };
         json!({ "name": name, "in": "query", "required": false,
-                "description": description, "schema": { "type": "string" } })
+                "description": description, "schema": schema })
     };
     let mut post = json!({
         "summary": "Write an image to a node (opt=set&type=flash)",
@@ -1479,7 +1522,7 @@ pub fn document() -> Value {
                 .iter()
                 .map(|(name, description)| {
                     json!({ "name": name, "in": "query", "required": false,
-                            "description": description, "schema": { "type": "string" } })
+                            "description": description, "schema": query_schema(alias.ty, name) })
                 })
                 .collect();
             if !query.is_empty() {
@@ -1489,10 +1532,7 @@ pub fn document() -> Value {
             let properties: serde_json::Map<String, Value> = params
                 .iter()
                 .map(|(name, description)| {
-                    (
-                        name.to_string(),
-                        json!({ "type": "string", "description": description }),
-                    )
+                    (name.to_string(), field_schema(alias.ty, name, description))
                 })
                 .collect();
             operation["requestBody"] = json!({
@@ -2013,6 +2053,113 @@ mod tests {
     #[test]
     fn the_document_is_openapi_3_1() {
         assert_eq!(document()["openapi"], "3.1.0");
+    }
+
+    fn node_property(doc: &Value, path: &str) -> Value {
+        doc["paths"][path]["post"]["requestBody"]["content"]["application/json"]["schema"]
+            ["properties"]["node"]
+            .clone()
+    }
+
+    #[test]
+    fn node_is_described_as_zero_to_three() {
+        let doc = document();
+        for path in [
+            "/api/bmc/reset",
+            "/api/bmc/usb",
+            "/api/bmc/usb-boot",
+            "/api/bmc/node-to-msd",
+        ] {
+            let node = node_property(&doc, path);
+            assert_eq!(node["type"], "integer", "{path}");
+            assert_eq!(node["minimum"], 0, "{path}");
+            assert_eq!(node["maximum"], 3, "{path}");
+            let description = node["description"].as_str().unwrap_or("");
+            assert!(
+                description.contains("0-based") && description.contains("0 to 3"),
+                "{path}: {description}"
+            );
+        }
+
+        let flash_node = doc["paths"]["/api/bmc"]["post"]["parameters"]
+            .as_array()
+            .expect("transfer parameters")
+            .iter()
+            .find(|param| param["name"] == "node")
+            .expect("flash node");
+        assert_eq!(flash_node["schema"]["type"], "integer");
+        assert_eq!(flash_node["schema"]["minimum"], 0);
+        assert_eq!(flash_node["schema"]["maximum"], 3);
+    }
+
+    #[test]
+    fn usb_mode_lists_the_bmc_route_and_cooling_documents_mode() {
+        let doc = document();
+        let usb_mode = &doc["paths"]["/api/bmc/usb"]["post"]["requestBody"]["content"]
+            ["application/json"]["schema"]["properties"]["mode"];
+        assert_eq!(usb_mode["type"], "integer");
+        assert_eq!(usb_mode["enum"], json!([0, 1, 2, 4, 5, 6]));
+        let text = usb_mode["description"].as_str().expect("usb mode text");
+        assert!(
+            text.contains('4') && text.contains('5') && text.contains('6'),
+            "{text}"
+        );
+
+        let cooling = &doc["paths"]["/api/bmc/cooling"]["post"]["requestBody"]["content"]
+            ["application/json"]["schema"]["properties"];
+        let mode = cooling["mode"]["description"]
+            .as_str()
+            .expect("cooling mode");
+        assert!(
+            mode.contains("`auto`") && mode.contains("`manual`"),
+            "{mode}"
+        );
+        let speed = cooling["speed"]["description"]
+            .as_str()
+            .expect("cooling speed");
+        assert!(speed.contains("`auto`"), "{speed}");
+    }
+
+    /// The documented min and max are sent to `get_node_param`, and one step
+    /// outside plus the wrapping values the parser used to accept, so the
+    /// description cannot drift from the daemon again.
+    #[test]
+    fn documented_node_bounds_match_get_node_param() {
+        use crate::api::get_node_param;
+        use actix_web::web;
+        use std::collections::HashMap;
+
+        let query = |node: i32| web::Query(HashMap::from([("node".to_string(), node.to_string())]));
+
+        let doc = document();
+        let mut seen = 0;
+        for alias in ALIASES {
+            if alias.method != Method::Post {
+                continue;
+            }
+            let path = format!("/api/bmc{}", alias.path);
+            let node = node_property(&doc, &path);
+            if node.is_null() {
+                continue;
+            }
+            seen += 1;
+            let min = node["minimum"].as_i64().expect("minimum") as i32;
+            let max = node["maximum"].as_i64().expect("maximum") as i32;
+            assert_eq!((min, max), (0, 3), "{path}");
+            for ok in min..=max {
+                assert!(
+                    get_node_param(&query(ok)).is_ok(),
+                    "{path} node={ok} must be accepted"
+                );
+            }
+            for bad in [max + 1, 256, 257, -256] {
+                assert!(
+                    get_node_param(&query(bad)).is_err(),
+                    "{path} node={bad} must be refused"
+                );
+            }
+        }
+        assert!(seen >= 4, "expected the four node operations, saw {seen}");
     }
 
     /// `park` lives on the hand-written transfer operation. `alternative_port`

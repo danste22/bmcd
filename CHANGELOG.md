@@ -10,6 +10,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **`node` values that used to wrap to another slot are refused**, and so are
+  USB `mode` 3 and 7, which used to panic. `node` is 0 to 3. `256` is not node
+  1. USB `mode` is 0, 1 or 2 (USB-A) or 4, 5 or 6 (BMC). Reported by
+  [@danste22](https://github.com/danste22).
+- **The API description says `node` is 0 to 3**, matching the daemon, and lists
+  every USB `mode` and the cooling `mode`. A client that followed the old "1-4"
+  text acted on the next node. Reported by
+  [@danste22](https://github.com/danste22).
+
 ## [2.61.0] — 2026-12-30
 
 ### Added

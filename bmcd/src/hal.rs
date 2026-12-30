@@ -66,7 +66,11 @@ impl TryFrom<i32> for NodeId {
     type Error = String;
 
     fn try_from(value: i32) -> Result<Self, Self::Error> {
-        (value as u8).try_into()
+        // Truncating to u8 first would accept 256 as node 1 and -256 as
+        // node 1. The API's range is 0..3; anything else is a refusal.
+        u8::try_from(value)
+            .map_err(|_| format!("node id {value} does not exist"))?
+            .try_into()
     }
 }
 
@@ -117,12 +121,20 @@ pub enum UsbMode {
 }
 
 impl UsbMode {
-    pub fn from_api_mode(value: i32) -> Self {
-        match value & 0b11 {
-            0 => UsbMode::Host,
-            1 => UsbMode::Device,
-            2 => UsbMode::Flash,
-            _ => unreachable!(),
+    /// The mode bits of `POST /usb`'s `mode` parameter: 0 host, 1 device,
+    /// 2 flash. Bit 2 (values 4, 5, 6) is the route, read beside this.
+    /// 3 and 7 were listed as "flash device" in a comment and hit
+    /// `unreachable!()`; they are refused, as is any other leftover.
+    pub fn from_api_mode(value: i32) -> Result<Self, String> {
+        match value {
+            0 | 4 => Ok(UsbMode::Host),
+            1 | 5 => Ok(UsbMode::Device),
+            2 | 6 => Ok(UsbMode::Flash),
+            _ => Err(
+                "Parameter `mode` must be 0, 1 or 2 (USB-A) or 4, 5 or 6 (BMC); \
+                 0 host, 1 device, 2 flash"
+                    .to_string(),
+            ),
         }
     }
 }
@@ -173,4 +185,36 @@ pub enum PowerControllerError {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Anyhow(#[from] anyhow::Error),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NodeId, UsbMode};
+
+    #[test]
+    fn node_id_from_i32_does_not_wrap() {
+        assert_eq!(NodeId::try_from(0).unwrap(), NodeId::Node1);
+        assert_eq!(NodeId::try_from(3).unwrap(), NodeId::Node4);
+        assert!(NodeId::try_from(4).is_err());
+        assert!(NodeId::try_from(256).is_err());
+        assert!(NodeId::try_from(257).is_err());
+        assert!(NodeId::try_from(-256).is_err());
+        assert!(NodeId::try_from(-1).is_err());
+    }
+
+    #[test]
+    fn usb_mode_from_api_refuses_three_and_leftovers() {
+        assert_eq!(UsbMode::from_api_mode(0).unwrap(), UsbMode::Host);
+        assert_eq!(UsbMode::from_api_mode(1).unwrap(), UsbMode::Device);
+        assert_eq!(UsbMode::from_api_mode(2).unwrap(), UsbMode::Flash);
+        assert_eq!(UsbMode::from_api_mode(4).unwrap(), UsbMode::Host);
+        assert_eq!(UsbMode::from_api_mode(5).unwrap(), UsbMode::Device);
+        assert_eq!(UsbMode::from_api_mode(6).unwrap(), UsbMode::Flash);
+        for bad in [3, 7, 8, -1, 256] {
+            assert!(
+                UsbMode::from_api_mode(bad).is_err(),
+                "mode {bad} must be refused"
+            );
+        }
+    }
 }
