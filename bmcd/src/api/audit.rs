@@ -36,6 +36,7 @@ use std::future::{ready, Ready};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 /// How long a collapsed refusal or uart burst is held before the count line.
@@ -55,6 +56,10 @@ const LOGIN_BODY_CAP: usize = 4 * 1024;
 /// body gets the same wait, or a caller without a password can hold memory
 /// by stopping in the middle of a request.
 const BODY_WAIT: Duration = Duration::from_secs(5);
+/// Bodies read at the same time, over both workers. The read is before
+/// authentication, so without a limit many stalled requests could hold
+/// `BODY_CAP` each: 16 of them hold 1 MiB.
+const BODY_READS: usize = 16;
 /// Longest value written on a line, after escaping.
 const VALUE_CAP: usize = 128;
 
@@ -62,6 +67,16 @@ const VALUE_CAP: usize = 128;
 #[derive(Clone, Default)]
 pub struct Audit {
     state: Arc<Mutex<AuditState>>,
+    reads: Arc<BodyReads>,
+}
+
+/// The free places for reading a body, `BODY_READS` in all.
+struct BodyReads(Semaphore);
+
+impl Default for BodyReads {
+    fn default() -> Self {
+        Self(Semaphore::new(BODY_READS))
+    }
 }
 
 /// Fingerprint of a key the add handler accepted. The middleware logs this,
@@ -587,6 +602,7 @@ where
         ready(Ok(AuditMiddleware {
             service: Rc::new(service),
             state: self.state.clone(),
+            reads: self.reads.clone(),
         }))
     }
 }
@@ -594,6 +610,7 @@ where
 pub struct AuditMiddleware<S> {
     service: Rc<S>,
     state: Arc<Mutex<AuditState>>,
+    reads: Arc<BodyReads>,
 }
 
 impl<S, B> Service<ServiceRequest> for AuditMiddleware<S>
@@ -611,11 +628,12 @@ where
     fn call(&self, request: ServiceRequest) -> Self::Future {
         let service = self.service.clone();
         let state = self.state.clone();
+        let reads = self.reads.clone();
         Box::pin(async move {
             // The client can cut the connection while the handler is still
             // running. The change, the audit line and a collector restart
             // then still have to happen, so they run in a task of their own.
-            let handle = actix_web::rt::spawn(handle_request(service, state, request));
+            let handle = actix_web::rt::spawn(handle_request(service, state, reads, request));
             match handle.await {
                 Ok(result) => result,
                 Err(_) => Err(actix_web::error::ErrorInternalServerError(
@@ -629,6 +647,7 @@ where
 async fn handle_request<S, B>(
     service: Rc<S>,
     state: Arc<Mutex<AuditState>>,
+    reads: Arc<BodyReads>,
     mut request: ServiceRequest,
 ) -> Result<ServiceResponse<EitherBody<B>>, Error>
 where
@@ -646,7 +665,13 @@ where
         .unwrap_or("")
         .to_string();
 
-    let body = if should_buffer(&method, &path, request.headers()) {
+    // With all the places taken, the request goes on unread: authentication
+    // then refuses it, or the handler reads the body itself. Only the value on
+    // the line is missing.
+    let read = should_buffer(&method, &path, request.headers())
+        .then(|| reads.0.try_acquire().ok())
+        .flatten();
+    let body = if let Some(_place) = read {
         match buffer_payload(&mut request, body_cap(&path)).await {
             Ok(body) => body,
             Err(BufferError::TooLarge) => {
@@ -2163,6 +2188,62 @@ mod tests {
         assert!(log.contains("action=power"), "{log}");
         assert!(log.contains("result=408"), "{log}");
         assert!(log.contains("error=timeout"), "{log}");
+    }
+
+    #[actix_web::test]
+    async fn with_all_reads_taken_a_request_goes_on_unread() {
+        let auth = LinuxAuthenticator::for_audit_tests(
+            [("root".into(), hash_of("a-long-enough-password"))],
+            "/nonexistent/shadow",
+        );
+        let audit = Audit::new();
+        let reads = audit.reads.clone();
+        let app = app_with_audit(auth, audit).await;
+        let token = login_token(&app, "a-long-enough-password").await;
+        let taken = reads.0.try_acquire_many(BODY_READS as u32).unwrap();
+        let (captured, _guard) = capture();
+
+        // No login, and a body that never ends: refused at once, not after
+        // BODY_WAIT, because nothing waits for the body.
+        type Chunks = std::pin::Pin<
+            Box<dyn futures::Stream<Item = Result<bytes::Bytes, actix_web::error::PayloadError>>>,
+        >;
+        let stalled: Chunks = Box::pin(futures::stream::pending());
+        let request = TestRequest::post()
+            .uri("/api/bmc/slow")
+            .peer_addr("192.0.2.9:9".parse().unwrap())
+            .insert_header(("Content-Type", "application/json"))
+            .to_request();
+        let (request, _) = request.replace_payload(stalled.into());
+        let response = tokio::time::timeout(Duration::from_secs(1), app.call(request))
+            .await
+            .expect("waited for a body before login");
+        let status = match response {
+            Ok(response) => response.status(),
+            Err(e) => e.as_response_error().status_code(),
+        };
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Somebody with a login still gets through, and leaves the line.
+        let change = || {
+            TestRequest::put()
+                .uri("/api/bmc/syslog")
+                .peer_addr("192.0.2.8:9".parse().unwrap())
+                .insert_header(("Authorization", format!("Bearer {token}")))
+                .insert_header(("Content-Type", "application/json"))
+                .set_payload(r#"{"enable":false}"#)
+                .to_request()
+        };
+        assert_eq!(call_service(&app, change()).await.status(), StatusCode::OK);
+        let log = log_of(&captured);
+        assert!(log.contains("action=syslog"), "{log}");
+        assert!(!log.contains("enable=false"), "{log}");
+
+        // Every place comes back, also after a read.
+        drop(taken);
+        assert_eq!(call_service(&app, change()).await.status(), StatusCode::OK);
+        assert!(log_of(&captured).contains("enable=false"));
+        assert_eq!(reads.0.available_permits(), BODY_READS);
     }
 
     #[actix_web::test]

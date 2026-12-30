@@ -86,6 +86,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   is 413. Every buffered body that does not finish in 5 seconds is 408.
   A caller without a password can no longer hold memory by stopping in
   the middle of a request.
+- **Requests without a login cannot fill the memory with their bodies.** At most
+  16 bodies are read for the audit line at the same time, which is 1 MiB. With
+  more than that, a request goes on as before, and only the value is missing on
+  its line.
 - **A cut request still writes the audit line.** The handler and the
   line run in a task of their own, so a client that leaves in the middle
   of a change still leaves the line.
