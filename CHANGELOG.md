@@ -10,6 +10,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.61.0] — 2026-12-30
+
 ### Added
 
 - **Every state-changing API call writes one audit line**, naming the
@@ -112,6 +114,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   defaults file is left as it is.
 - **A cut collector change still restarts rsyslog.** The restart is armed
   as soon as the settings are stored.
+
+### Dependencies
+
+- `symlink` 0.1.0, removed
+- `tracing-appender` 0.2.5, removed
 
 ## [2.60.0] — 2026-12-29
 
