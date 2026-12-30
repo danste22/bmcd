@@ -32,7 +32,6 @@ use crate::app::transfer_action::InitializeTransfer;
 use crate::app::transfer_action::UpgradeCommand;
 use crate::app::update_check;
 use crate::app::upgrade_worker::{check_staging_room, StagingRefusal};
-use crate::authentication::authentication_context::Actor;
 use crate::hal::{NodeId, UsbMode, UsbRoute};
 use crate::serial_service::serial::SerialConnections;
 use crate::serial_service::{legacy_serial_get_handler, legacy_serial_set_handler};
@@ -42,7 +41,7 @@ use actix_files::file_extension_to_mime;
 use actix_multipart::Multipart;
 use actix_web::guard::{fn_guard, GuardContext};
 use actix_web::http::{header, StatusCode};
-use actix_web::{post, web, HttpMessage, HttpRequest, HttpResponse, Responder};
+use actix_web::{post, web, HttpRequest, HttpResponse, Responder};
 use anyhow::Context;
 use async_compression::Level;
 use humansize::{format_size, DECIMAL};
@@ -578,61 +577,7 @@ pub(crate) async fn dispatch(
     query: Query,
     request: &HttpRequest,
 ) -> LegacyResponse {
-    let response = dispatch_inner(bmc, serial, ty, is_set, query.clone()).await;
-
-    if is_set {
-        audit(ty, &query, request, &response);
-    }
-
-    response
-}
-
-/// One line per mutating call, on its own `audit` target.
-///
-/// Placed around the dispatcher rather than inside each handler for the same
-/// reason the dispatcher exists at all: there is one table of operations and
-/// two spellings of it, so an audit line written here cannot be missing from
-/// an endpoint somebody adds later. Reads are not logged — they are the
-/// majority of the traffic and none of the risk.
-///
-/// The failure to fix is that a `power off` from the interface, from `tpi` on
-/// the board and from a token over the network all looked the same. So the
-/// line says which of those it was, and names the loopback bypass explicitly
-/// when that is the answer.
-fn audit(ty: &str, query: &Query, request: &HttpRequest, response: &LegacyResponse) {
-    let actor = request
-        .extensions()
-        .get::<Actor>()
-        .cloned()
-        // No actor recorded means the request never passed the authentication
-        // middleware. That should not happen, and saying so is better than
-        // quietly attributing it to nobody.
-        .map_or_else(|| "unattributed".to_string(), |actor| actor.to_string());
-
-    let peer = request
-        .connection_info()
-        .peer_addr()
-        .unwrap_or("unknown")
-        .to_string();
-
-    let outcome = match response {
-        LegacyResponse::Error(status, message) => format!("{} {}", status.as_u16(), message),
-        _ => "ok".to_string(),
-    };
-
-    tracing::info!(
-        target: "audit",
-        action = ty,
-        node = query.get("node").map(String::as_str).unwrap_or("-"),
-        actor = actor,
-        peer = peer,
-        outcome = outcome,
-        "{} by {} from {}: {}",
-        ty,
-        actor,
-        peer,
-        outcome
-    );
+    dispatch_inner(bmc, serial, ty, is_set, query, request).await
 }
 
 async fn dispatch_inner(
@@ -641,6 +586,7 @@ async fn dispatch_inner(
     ty: &str,
     is_set: bool,
     query: Query,
+    request: &HttpRequest,
 ) -> LegacyResponse {
     match (ty, is_set) {
         ("usb_boot", true) => usb_boot(bmc, query).await.into(),
@@ -684,7 +630,7 @@ async fn dispatch_inner(
         ("hostname", false) => get_hostname().await.into(),
         ("hostname", true) => set_hostname(query).await,
         ("config", false) => get_config(bmc).await.into(),
-        ("config", true) => set_config(bmc, query).await,
+        ("config", true) => set_config(bmc, query, request).await,
         _ => (
             StatusCode::BAD_REQUEST,
             format!("Invalid `type` parameter {}", ty),
@@ -753,7 +699,7 @@ async fn get_config(bmc: &BmcApplication) -> impl Into<LegacyResponse> {
 /// Reports per field rather than as one verdict. There is no way to roll a
 /// hostname and a set of firmware sources back together, so a partial apply
 /// reported as a failure would leave an operator unsure which half took.
-async fn set_config(bmc: &BmcApplication, query: Query) -> LegacyResponse {
+async fn set_config(bmc: &BmcApplication, query: Query, request: &HttpRequest) -> LegacyResponse {
     let Some(body) = query.get("config") else {
         return LegacyResponse::bad_request("Missing `config` parameter");
     };
@@ -763,7 +709,7 @@ async fn set_config(bmc: &BmcApplication, query: Query) -> LegacyResponse {
         Err(e) => return LegacyResponse::bad_request(format!("`config` is not valid: {e}")),
     };
 
-    match crate::app::config_export::import(bmc, &document).await {
+    match crate::app::config_export::import(bmc, &document, &request.into()).await {
         Ok(report) => LegacyResponse::Success(Some(json!(report))),
         Err(e) => LegacyResponse::bad_request(e),
     }

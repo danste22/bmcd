@@ -10,6 +10,109 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Every state-changing API call writes one audit line**, naming the
+  action, the value when it is on the allowlist, the user, the peer and
+  the result. Login and logout are included. Power, reset and USB name
+  the node and the new setting in both the legacy form and the path
+  form. A password, a certificate, a client CA, a backup and a config
+  import never log a value. The factory-password gate is logged once
+  per boot. Failed reads write one error line. Front-panel power and
+  reset, an automatic revert of an unconfirmed change, and opening or
+  closing a serial console are audited too. So are the ACME changes, with
+  the directory URL and the names that were asked for.
+- **A name typed at a failed login is escaped once.** A space was written
+  as `\\s`, so `ro ot` appeared as `user=ro\\sot` instead of `user=ro\sot`.
+- **You can point the board at a collector** through `GET` and `PUT /api/bmc/syslog`:
+  `enable`, `host`, `port` and `protocol` (`udp` or `tcp`). The defaults are
+  port 514 and UDP. The host is a hostname, an IPv4 address or `[IPv6]`;
+  anything else is refused, because it is written into a config file.
+  `enable` true needs a host. Turning it off keeps the last host, port and
+  protocol. Settings live in `/etc/bmcd/syslog.json`; rsyslog reads
+  `/etc/rsyslog.d/50-collector.conf`. The forwarding action queues in memory,
+  capped, and retries without limit: after 10 seconds, then less often, but at
+  least once a minute. Nothing is written to NAND. The file is
+  checked with `rsyslogd -N1` before it is used; a file rsyslog refuses is
+  put back. The answer is sent first, and rsyslog is restarted about one
+  second later. A `-R` set by hand in `/etc/default/syslogd` is imported as
+  UDP the first time the settings are read, if `syslog.json` is absent, and
+  that file is left untouched. The firmware drop-in from that `-R` is then
+  removed, so the board does not forward twice. After a hostname change,
+  rsyslog is restarted so later lines carry the new name. There is no
+  legacy form. Change the factory password first. Traffic to the collector
+  is plaintext, for UDP and TCP. A full queue drops rather than stalling
+  local logging. A change names `enable`, the host, the port and the
+  protocol on the audit line. Importing a saved configuration applies the
+  collector and writes that same line with the user and the address, but only
+  when the collector changed. rsyslog is then restarted one second later too.
+  The queue holds 10000 lines. Forwarded lines use RFC 5424, so they carry
+  the year and the time zone.
+
+### Changed
+
+- **bmcd writes every log line to the system log**, not only audit lines.
+  The hourly files in `/tmp` are gone. Audit lines keep authpriv; other
+  lines use local0. Debug and trace stay on stdout. A missing `/dev/log`
+  is not an error. A full socket drops the line rather than stalling the
+  daemon, and the next line that arrives names how many were dropped.
+- **Audit lines ignore `log.directive`.** A `warn` directive used to drop
+  audit info. Audit still goes to the system log at info, as it did on hive.
+
+### Fixed
+
+- **A caller without a login cannot fill the log with `type=uart`.** A
+  refusal is joined with the others before anything else, and the node in
+  the key is one of the four or `other`.
+- **A `POST` that only reads writes no audit line**: `/serial/status`, which
+  the web page asks for every few seconds, and the two `validate` calls.
+- **The count of a burst is written when the burst is over**, not at the next
+  request.
+- **A user name from a proxy cannot add fields to a line.** Every field is
+  escaped in one place.
+- **One line for one change.** The separate lines for a password, a client CA
+  and a removed certificate are gone, and so is the warning for each request
+  that the factory-password gate refuses. The line for an installed
+  certificate stays, because it names the subject and the expiry date.
+- **A refused cross-site or percent-encoded request is a debug message**
+  beside its audit line, which is joined.
+- **A fan change names the fan and the speed.**
+- **The audit middleware caps a body before login.** A request with no
+  `Content-Length` can no longer fill RAM. `action` and `path` are escaped.
+  Refusals collapse with the action in the key. An added SSH key logs its
+  fingerprint, never the key. One `Audit` is shared by both workers.
+  A refused serial websocket handshake is logged.
+- **A body before login has the login limits.** A login body over 4 KiB
+  is 413. Every buffered body that does not finish in 5 seconds is 408.
+  A caller without a password can no longer hold memory by stopping in
+  the middle of a request.
+- **Requests without a login cannot fill the memory with their bodies.** At most
+  16 bodies are read for the audit line at the same time, which is 1 MiB. With
+  more than that, a request goes on as before, and only the value is missing on
+  its line.
+- **A cut request still writes the audit line.** The handler and the
+  line run in a task of their own, so a client that leaves in the middle
+  of a change still leaves the line.
+- **Unknown refusal actions collapse as `other`.** A made-up `type=` no
+  longer writes its own line. A full collapse list writes the dropped
+  count first. A body that is too large, or that breaks off, leaves an
+  audit line. A collector change names `enable` with the host, port and
+  protocol.
+- **The collector check creates rsyslog's work directories.** `/run` is a
+  tmpfs, so `/run/rsyslog` is gone after every boot until something creates
+  it. `rsyslogd -N1` refuses a missing work directory, and that refusal was
+  reported as a bad collector file. `GET` and `PUT /api/bmc/syslog` then
+  answered 400, and the interface hid the Collector card. The check now
+  creates `/run/rsyslog` before it runs.
+- **A backup with no collector leaves the target collector alone.** Export
+  omits `syslog` when the host is empty, as it already omits an empty NTP
+  list.
+- **A refused hand-set `-R` no longer locks the collector API.** `GET` and
+  `PUT` use the defaults, and a later `PUT` can set a collector. The old
+  defaults file is left as it is.
+- **A cut collector change still restarts rsyslog.** The restart is armed
+  as soon as the settings are stored.
+
 ## [2.60.0] — 2026-12-29
 
 ### Added
