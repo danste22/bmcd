@@ -10,6 +10,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.61.1] — 2026-12-31
+
 ### Fixed
 
 - **`node` values that used to wrap to another slot are refused**, and so are
