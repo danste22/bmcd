@@ -55,3 +55,36 @@ pub fn get_node_param(
 
     Ok(node)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::get_node_param;
+    use crate::hal::NodeId;
+    use actix_web::web;
+    use std::collections::HashMap;
+
+    fn query(node: &str) -> web::Query<HashMap<String, String>> {
+        web::Query(HashMap::from([("node".to_string(), node.to_string())]))
+    }
+
+    #[test]
+    fn get_node_param_accepts_zero_through_three() {
+        assert_eq!(get_node_param(&query("0")).unwrap(), NodeId::Node1);
+        assert_eq!(get_node_param(&query("1")).unwrap(), NodeId::Node2);
+        assert_eq!(get_node_param(&query("2")).unwrap(), NodeId::Node3);
+        assert_eq!(get_node_param(&query("3")).unwrap(), NodeId::Node4);
+    }
+
+    #[test]
+    fn get_node_param_refuses_values_that_used_to_wrap() {
+        for bad in ["4", "256", "257", "-256", "-1"] {
+            let err = get_node_param(&query(bad)).expect_err(bad);
+            let crate::api::into_legacy_response::LegacyResponse::Error(status, message) = err
+            else {
+                panic!("{bad}: expected a 400, got {err:?}");
+            };
+            assert_eq!(status, actix_web::http::StatusCode::BAD_REQUEST, "{bad}");
+            assert!(message.contains("out of range 0..3"), "{bad}: {message}");
+        }
+    }
+}

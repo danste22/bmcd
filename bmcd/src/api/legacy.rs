@@ -1419,16 +1419,16 @@ async fn get_node1_usb_mode(bmc: &BmcApplication) -> LegacyResponse {
 /// switches the USB configuration.
 /// API values are mapped to the `UsbConfig` as followed:
 ///
-/// | i32 | Mode         | Route |
-/// |-----|--------------|-------|
-/// | 0   | Host         | USB-A |
-/// | 1   | Device       | USB-A |
-/// | 2   | Flash host   | USB-A |
-/// | 3   | Flash device | USB-A |
-/// | 4   | Host         | BMC   |
-/// | 5   | Device       | BMC   |
-/// | 6   | Flash host   | BMC   |
-/// | 7   | Flash device | BMC   |
+/// | i32 | Mode  | Route |
+/// |-----|-------|-------|
+/// | 0   | Host  | USB-A |
+/// | 1   | Device| USB-A |
+/// | 2   | Flash | USB-A |
+/// | 4   | Host  | BMC   |
+/// | 5   | Device| BMC   |
+/// | 6   | Flash | BMC   |
+///
+/// 3 and 7 are refused: there is no "flash device" mode, and they used to panic.
 ///
 async fn set_usb_mode(bmc: &BmcApplication, query: Query) -> LegacyResult<()> {
     let node = get_node_param(&query)?;
@@ -1439,7 +1439,7 @@ async fn set_usb_mode(bmc: &BmcApplication, query: Query) -> LegacyResult<()> {
     let mode_num = i32::from_str(mode_str)
         .map_err(|_| LegacyResponse::bad_request("Parameter `mode` is not a number"))?;
 
-    let mode = UsbMode::from_api_mode(mode_num);
+    let mode = UsbMode::from_api_mode(mode_num).map_err(LegacyResponse::bad_request)?;
 
     let route = if (mode_num >> 2) & 0x1 == 1 {
         UsbRoute::Bmc
