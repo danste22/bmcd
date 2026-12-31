@@ -40,6 +40,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **A flash or firmware transfer on `POST /api/bmc` answers `{"handle": N}` as
   `application/json`**, not as `text/plain`. The body is unchanged. Reported by
   [@danste22](https://github.com/danste22).
+- **Firmware `kind` is a string enum** (`github`, `http`, `local`) in the API
+  description, and QoS ports share one `QosPort` schema, so a generated client
+  does not get a `oneOf` of three constants or a duplicated port object.
+  Reported by
+  [@danste22](https://github.com/danste22).
 
 ### Fixed
 
