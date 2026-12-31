@@ -33,6 +33,7 @@
 //! `Tls::effective_*` in `crate::config` is where that precedence is decided.
 
 use crate::api::into_legacy_response::LegacyResponse;
+use crate::api::responses::ReloadRequired;
 use crate::app::ssh_keys::{AuthorizedKeys, AUTHORIZED_KEYS};
 use crate::authentication::authentication_context::{Actor, Guesser};
 use crate::authentication::authentication_errors::AuthenticationError;
@@ -504,10 +505,10 @@ async fn put_client_ca(
     // new anchor only takes effect on a fresh listener -- and the answer has
     // to be sent before the daemon goes, or the caller sees a dropped
     // connection and no reason for it.
-    Ok(HttpResponse::Accepted().json(serde_json::json!({
-        "reload_required": true,
-        "detail": "Stored. It takes effect when the daemon reloads."
-    })))
+    Ok(HttpResponse::Accepted().json(ReloadRequired {
+        reload_required: true,
+        detail: "Stored. It takes effect when the daemon reloads.",
+    }))
 }
 
 async fn delete_client_ca(
@@ -534,10 +535,10 @@ async fn delete_client_ca(
     config::remove_client_ca()
         .map_err(|e| LegacyResponse::from(anyhow::anyhow!("could not remove the CA: {e}")))?;
 
-    Ok(HttpResponse::Accepted().json(serde_json::json!({
-        "reload_required": true,
-        "detail": "Removed. It takes effect when the daemon reloads."
-    })))
+    Ok(HttpResponse::Accepted().json(ReloadRequired {
+        reload_required: true,
+        detail: "Removed. It takes effect when the daemon reloads.",
+    }))
 }
 
 #[cfg(test)]

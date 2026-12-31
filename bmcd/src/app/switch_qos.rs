@@ -15,15 +15,17 @@ const LOW_UPLINK_REFUSAL: &str =
     "A nonzero ingress or egress limit below 10000 kbit/s on ge0 or ge1 can block remote access. \
      Set allow_low_uplink_rates to true to acknowledge this risk and test the policy.";
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(rename = "QosPort")]
 pub(crate) struct QosPort {
     pub name: String,
     pub ingress: u32,
     pub egress: u32,
     pub priority: u8,
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
+#[schemars(rename = "QosState")]
 pub(crate) struct QosState {
     supported: bool,
     ports: Vec<QosPort>,

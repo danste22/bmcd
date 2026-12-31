@@ -68,6 +68,7 @@ pub enum FileOrigin {
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
+#[schemars(rename = "AddressView")]
 pub struct AddressView {
     /// The document the board is on, as this daemon understands it.
     pub running: AddressDocument,

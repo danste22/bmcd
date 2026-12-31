@@ -2,11 +2,11 @@
 //! Read-only DSA diagnostics. No client-supplied paths or commands.
 use crate::app::switch_info::switch_attribute;
 use actix_web::{web, HttpResponse};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 use std::fs;
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::Path,
     process::Stdio,
     time::{Duration, Instant},
@@ -27,59 +27,122 @@ fn read(path: impl AsRef<Path>) -> String {
         .to_owned()
 }
 
-const STATS: [&str; 10] = [
-    "rx_bytes",
-    "tx_bytes",
-    "rx_packets",
-    "tx_packets",
-    "rx_errors",
-    "tx_errors",
-    "rx_crc_errors",
-    "rx_dropped",
-    "tx_dropped",
-    "collisions",
-];
+/// One switch port's counters since boot. `null` when the kernel has none.
+#[derive(Debug, Default, Serialize, JsonSchema)]
+pub(crate) struct PortCounters {
+    /// `node1` to `node4`, `ge0` or `ge1`.
+    name: &'static str,
+    carrier_changes: Option<u64>,
+    rx_bytes: Option<u64>,
+    tx_bytes: Option<u64>,
+    rx_packets: Option<u64>,
+    tx_packets: Option<u64>,
+    rx_errors: Option<u64>,
+    tx_errors: Option<u64>,
+    rx_crc_errors: Option<u64>,
+    rx_dropped: Option<u64>,
+    tx_dropped: Option<u64>,
+    collisions: Option<u64>,
+}
+
+impl PortCounters {
+    fn read(name: &'static str) -> Self {
+        let base = Path::new("/sys/class/net").join(name);
+        let count = |file: &str| read(base.join(file)).parse::<u64>().ok();
+        let stat = |key: &str| count(&format!("statistics/{key}"));
+        Self {
+            name,
+            carrier_changes: count("carrier_changes"),
+            rx_bytes: stat("rx_bytes"),
+            tx_bytes: stat("tx_bytes"),
+            rx_packets: stat("rx_packets"),
+            tx_packets: stat("tx_packets"),
+            rx_errors: stat("rx_errors"),
+            tx_errors: stat("tx_errors"),
+            rx_crc_errors: stat("rx_crc_errors"),
+            rx_dropped: stat("rx_dropped"),
+            tx_dropped: stat("tx_dropped"),
+            collisions: stat("collisions"),
+        }
+    }
+}
+
+/// The bond over the two uplinks.
+#[derive(Debug, Serialize, JsonSchema)]
+pub(crate) struct Bond {
+    /// The kernel's name of the bonding mode, or `independent` without a bond.
+    mode: String,
+    slaves: Vec<String>,
+    /// The uplink in use in `active-backup` mode, otherwise empty.
+    active: String,
+}
+
+/// `GET /api/bmc/network/switch/metrics`.
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(rename = "SwitchMetrics")]
+pub(crate) struct Metrics {
+    /// Seconds since the BMC started, when the sample was taken.
+    uptime: f64,
+    /// How often the counters behind the newest rate change: 500 or 3000 ms.
+    sample_ms: u32,
+    ports: Vec<PortCounters>,
+    bond: Bond,
+    /// By port name: `[rx, tx]` in Mbit/s, one pair a second, oldest first,
+    /// for at most a minute. `[null, null]` is an interval without a rate.
+    history: BTreeMap<&'static str, Vec<Rate>>,
+}
 
 type Octets = (u64, [u64; 2]);
-fn sample(active: bool) -> Option<(Value, Option<Vec<Octets>>)> {
+struct Sample {
+    uptime: f64,
+    ports: [PortCounters; PORTS.len()],
+    bond: Bond,
+    octets: Option<Vec<Octets>>,
+}
+
+fn sample(active: bool) -> Option<Sample> {
     let uptime = read("/proc/uptime")
         .split_whitespace()
         .next()?
         .parse::<f64>()
         .ok()?;
-    let ports = PORTS.map(|name| {
-        let base = Path::new("/sys/class/net").join(name);
-        let mut port = json!({"name": name, "carrier_changes": read(base.join("carrier_changes")).parse::<u64>().ok()});
-        for key in STATS {
-            port[key] = json!(read(base.join("statistics").join(key)).parse::<u64>().ok());
-        }
-        port
-    });
+    let ports = PORTS.map(PortCounters::read);
     let dir = Path::new("/sys/class/net/bond0/bonding");
-    let members = read(dir.join("slaves"));
-    let slaves: Vec<_> = members
+    let slaves: Vec<_> = read(dir.join("slaves"))
         .split_whitespace()
         .filter(|s| matches!(*s, "ge0" | "ge1"))
+        .map(str::to_owned)
         .collect();
-    let mode = read(dir.join("mode"));
     let mode = if slaves.is_empty() {
-        "independent"
+        "independent".to_owned()
     } else {
-        mode.split_whitespace().next().unwrap_or("unknown")
+        read(dir.join("mode"))
+            .split_whitespace()
+            .next()
+            .unwrap_or("unknown")
+            .to_owned()
+    };
+    let active_slave = if mode == "active-backup" {
+        read(dir.join("active_slave"))
+    } else {
+        String::new()
     };
     // The DSA stats above are cached by the driver. Only tp2_octets
     // initiates new SMI transactions on pins shared with I2C.
     let octets = if active { octet_sample() } else { None };
-    Some((
-        json!({"uptime":uptime, "ports":ports, "bond":{
-            "mode":mode, "slaves":slaves,
-            "active": if mode == "active-backup" { read(dir.join("active_slave")) } else { String::new() }
-        }}),
+    Some(Sample {
+        uptime,
+        ports,
+        bond: Bond {
+            mode,
+            slaves,
+            active: active_slave,
+        },
         octets,
-    ))
+    })
 }
 
-fn response(data: &Value) -> HttpResponse {
+fn response(data: &impl Serialize) -> HttpResponse {
     HttpResponse::Ok()
         .insert_header(("Cache-Control", "no-store"))
         .json(data)
@@ -102,7 +165,7 @@ struct Series {
 }
 
 impl Series {
-    fn push(&mut self, time: f64, port: &Value, octets: Option<Octets>) {
+    fn push(&mut self, time: f64, port: &PortCounters, octets: Option<Octets>) {
         let tick = TICK.as_secs_f64();
         let elapsed = self
             .last_tick
@@ -142,8 +205,13 @@ impl Series {
         self.rates.push_back(rate);
     }
 
-    fn sample_rate(&mut self, time: f64, port: &Value, octets: Option<Octets>) -> Option<[f64; 2]> {
-        let changes = port["carrier_changes"].as_u64();
+    fn sample_rate(
+        &mut self,
+        time: f64,
+        port: &PortCounters,
+        octets: Option<Octets>,
+    ) -> Option<[f64; 2]> {
+        let changes = port.carrier_changes;
         if self.changes != changes {
             self.reset_counters();
             self.changes = changes;
@@ -168,8 +236,8 @@ impl Series {
         }))
     }
 
-    fn cached_rate(&mut self, time: f64, port: &Value) -> Option<[f64; 2]> {
-        let bytes = match (port["rx_bytes"].as_u64(), port["tx_bytes"].as_u64()) {
+    fn cached_rate(&mut self, time: f64, port: &PortCounters) -> Option<[f64; 2]> {
+        let bytes = match (port.rx_bytes, port.tx_bytes) {
             (Some(rx), Some(tx)) => [rx, tx],
             _ => {
                 self.samples.clear();
@@ -255,27 +323,31 @@ pub(crate) fn start_sampler() {
         loop {
             timer.tick().await;
             let active = SAMPLER.lock().await.active(Instant::now());
-            let Ok(Some((mut data, octets))) =
-                tokio::task::spawn_blocking(move || sample(active)).await
-            else {
+            let Ok(Some(sample)) = tokio::task::spawn_blocking(move || sample(active)).await else {
                 SAMPLER.lock().await.snapshot = None;
                 continue;
             };
-            let time = data["uptime"].as_f64().unwrap();
-            data["sample_ms"] = json!(if octets.is_some() { 500 } else { 3000 });
-            let mut history = serde_json::Map::new();
+            let octets = sample.octets;
+            let mut history = BTreeMap::new();
             for (i, port) in PORTS.iter().enumerate() {
                 series[i].push(
-                    time,
-                    &data["ports"][i],
+                    sample.uptime,
+                    &sample.ports[i],
                     octets.as_ref().map(|items| items[i]),
                 );
-                history.insert((*port).to_owned(), json!(series[i].history()));
+                history.insert(*port, series[i].history());
             }
 
-            data["history"] = Value::Object(history);
-            let bytes = web::Bytes::from(data.to_string());
-            SAMPLER.lock().await.snapshot = Some((Instant::now(), bytes));
+            let metrics = Metrics {
+                uptime: sample.uptime,
+                sample_ms: if octets.is_some() { 500 } else { 3000 },
+                ports: sample.ports.into(),
+                bond: sample.bond,
+                history,
+            };
+            SAMPLER.lock().await.snapshot = serde_json::to_vec(&metrics)
+                .ok()
+                .map(|bytes| (Instant::now(), bytes.into()));
         }
     });
 }
@@ -292,11 +364,24 @@ pub(super) async fn counters() -> HttpResponse {
     }
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord, Serialize, Debug)]
-struct Entry {
+/// One address the switch has learned.
+#[derive(PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema, Debug)]
+#[schemars(rename = "SwitchMac")]
+pub(crate) struct Entry {
+    /// `node1` to `node4`, `ge0`, `ge1`, or `bond0` for bonded uplinks.
     port: String,
     mac: String,
+    /// `null` when the switch reports none.
     vlan: Option<u16>,
+}
+
+/// `GET /api/bmc/network/switch/macs`.
+#[derive(Serialize, JsonSchema, Debug)]
+#[schemars(rename = "SwitchMacs")]
+pub(crate) struct Macs {
+    entries: Vec<Entry>,
+    /// There are more than the 512 that are listed.
+    truncated: bool,
 }
 
 const MAX_FDB_BYTES: usize = 256 * 1024;
@@ -389,7 +474,7 @@ async fn bridge_dump() -> Option<Vec<u8>> {
 }
 
 // Each bridge dump scans the ASIC. Coalesce concurrent browser requests.
-static FDB: Mutex<Option<(Instant, Value)>> = Mutex::const_new(None);
+static FDB: Mutex<Option<(Instant, Macs)>> = Mutex::const_new(None);
 pub(super) async fn macs() -> HttpResponse {
     let mut cache = FDB.lock().await;
     if let Some((at, data)) = cache.as_ref() {
@@ -401,10 +486,10 @@ pub(super) async fn macs() -> HttpResponse {
         return HttpResponse::ServiceUnavailable().finish();
     };
     let flat = read("/sys/class/net/br0/bridge/vlan_filtering") == "0";
-    let Some((rows, truncated)) = learned(&out, flat) else {
+    let Some((entries, truncated)) = learned(&out, flat) else {
         return HttpResponse::ServiceUnavailable().finish();
     };
-    let data = json!({"entries":rows, "truncated": truncated});
+    let data = Macs { entries, truncated };
     let result = response(&data);
     *cache = Some((Instant::now(), data));
     result
@@ -413,12 +498,24 @@ pub(super) async fn macs() -> HttpResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{json, Value};
+
+    /// The counters a test names; the others are absent.
+    fn counters_of(port: Value) -> PortCounters {
+        PortCounters {
+            carrier_changes: port["carrier_changes"].as_u64(),
+            rx_bytes: port["rx_bytes"].as_u64(),
+            tx_bytes: port["tx_bytes"].as_u64(),
+            ..PortCounters::default()
+        }
+    }
+
     #[test]
     fn rates_cover_driver_batches_and_expire() {
         let mut series = Series::default();
         for n in 0..=150 {
             let batches = n / 6;
-            series.push(n as f64 * 0.5, &json!({"rx_bytes": batches * 375000, "tx_bytes": batches * 750000, "carrier_changes": 1}), None);
+            series.push(n as f64 * 0.5, &counters_of(json!({"rx_bytes": batches * 375000, "tx_bytes": batches * 750000, "carrier_changes": 1})), None);
             if n < 6 {
                 assert!(series.history().is_empty());
             } else {
@@ -430,14 +527,14 @@ mod tests {
         for (t, rx, changes) in [(75.5, 0, 1), (79., 10, 1), (79.5, 20, 2)] {
             series.push(
                 t,
-                &json!({"rx_bytes":rx,"tx_bytes":0,"carrier_changes":changes}),
+                &counters_of(json!({"rx_bytes":rx,"tx_bytes":0,"carrier_changes":changes})),
                 None,
             );
             assert!(series.history().contains(&[Some(1.), Some(2.)]));
             assert_eq!(series.history().last(), Some(&[None; 2]));
             assert_eq!(series.samples.len(), 1);
         }
-        series.push(80., &json!({}), None);
+        series.push(80., &counters_of(json!({})), None);
         assert!(series.samples.is_empty());
     }
     #[test]
@@ -452,7 +549,8 @@ mod tests {
             (7, 3, [500_000, 500_000]), // Link up; rebase even if counters increased.
             (8, 3, [625_000, 625_000]),
         ] {
-            let port = json!({"rx_bytes": 1, "tx_bytes": 1, "carrier_changes": changes});
+            let port =
+                counters_of(json!({"rx_bytes": 1, "tx_bytes": 1, "carrier_changes": changes}));
             series.push(tick as f64 * 0.5, &port, Some((tick * 100_000_000, bytes)));
             match tick {
                 5 | 7 => assert_eq!(series.history().last(), Some(&[None; 2])),
@@ -465,13 +563,49 @@ mod tests {
             [[Some(10.), Some(20.)], [Some(0.); 2], [Some(10.); 2]]
         );
 
-        let port = json!({"rx_bytes": 1, "tx_bytes": 1, "carrier_changes": 3});
+        let port = counters_of(json!({"rx_bytes": 1, "tx_bytes": 1, "carrier_changes": 3}));
         series.push(4.5, &port, None);
         assert!(series.history().contains(&[Some(10.), Some(20.)]));
         assert_eq!(series.history().last(), Some(&[None; 2]));
         series.push(65.0, &port, None);
         assert!(series.history().is_empty());
     }
+    /// The web interface draws its graph from these names.
+    #[test]
+    fn the_metrics_keep_their_wire_format() {
+        let metrics = Metrics {
+            uptime: 7405.5,
+            sample_ms: 3000,
+            ports: vec![PortCounters {
+                name: "node1",
+                rx_bytes: Some(1),
+                ..PortCounters::default()
+            }],
+            bond: Bond {
+                mode: "independent".into(),
+                slaves: vec![],
+                active: String::new(),
+            },
+            history: BTreeMap::from([("node1", vec![[Some(1.5), Some(2.0)], [None; 2]])]),
+        };
+        assert_eq!(
+            json!(metrics),
+            json!({
+                "uptime": 7405.5,
+                "sample_ms": 3000,
+                "ports": [{
+                    "name": "node1", "carrier_changes": null,
+                    "rx_bytes": 1, "tx_bytes": null,
+                    "rx_packets": null, "tx_packets": null,
+                    "rx_errors": null, "tx_errors": null, "rx_crc_errors": null,
+                    "rx_dropped": null, "tx_dropped": null, "collisions": null
+                }],
+                "bond": { "mode": "independent", "slaves": [], "active": "" },
+                "history": { "node1": [[1.5, 2.0], [null, null]] }
+            })
+        );
+    }
+
     #[test]
     fn fast_reads_expire_after_clients_stop_polling() {
         let mut sampler = Sampler {
@@ -489,7 +623,9 @@ mod tests {
     fn a_full_minute_survives_starting_and_stopping_fast_reads() {
         let mut series = Series::default();
         for n in 0..=140 {
-            let port = json!({"rx_bytes": n * 62500, "tx_bytes": n * 125000, "carrier_changes": 1});
+            let port = counters_of(
+                json!({"rx_bytes": n * 62500, "tx_bytes": n * 125000, "carrier_changes": 1}),
+            );
             let fast = match n {
                 130 => Some((1_000_000_000, [0, 0])),
                 131 => Some((1_100_000_000, [125_000, 250_000])),
@@ -509,7 +645,7 @@ mod tests {
     #[test]
     fn octets_use_hardware_timestamp_and_reset_on_counter_decrease() {
         let mut series = Series::default();
-        let port = json!({"rx_bytes": 1, "tx_bytes": 1, "carrier_changes": 1});
+        let port = counters_of(json!({"rx_bytes": 1, "tx_bytes": 1, "carrier_changes": 1}));
         series.push(1.0, &port, Some((1_000_000_000, [0, 0])));
         series.push(1.5, &port, Some((1_100_000_000, [125_000, 250_000])));
         assert_eq!(series.history().last(), Some(&[Some(10.), Some(20.)]));
@@ -522,7 +658,7 @@ mod tests {
     #[test]
     fn missing_ticks_leave_gaps_and_a_reboot_discards_the_old_timeline() {
         let mut series = Series::default();
-        let port = json!({"carrier_changes": 1});
+        let port = counters_of(json!({"carrier_changes": 1}));
         for n in 0..=4 {
             series.push(
                 10.0 + n as f64 * 0.5,
@@ -530,7 +666,7 @@ mod tests {
                 Some((n * 500_000_000, [n * 62500; 2])),
             );
         }
-        series.push(14.0, &json!({}), None);
+        series.push(14.0, &counters_of(json!({})), None);
         let expected = json!([[1., 1.], [1., 1.], [null, null], [null, null]]);
         assert_eq!(json!(series.history()), expected);
         series.push(14.0, &port, None);

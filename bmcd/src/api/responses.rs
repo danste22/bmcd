@@ -143,3 +143,19 @@ pub struct BoardInfo {
     pub ip: Vec<crate::app::bmc_info::NetInfo>,
     pub storage: Vec<crate::app::bmc_info::StorageInfo>,
 }
+
+/// `POST /api/bmc/firmware/install` -- what is staged now, and from where.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct FirmwareStaged {
+    /// The version the next reboot takes.
+    pub staged: String,
+    /// The id of the source it came from.
+    pub source: String,
+}
+
+/// `PUT` and `DELETE /api/bmc/access/client-ca` -- stored, not in effect yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct ReloadRequired {
+    pub reload_required: bool,
+    pub detail: &'static str,
+}

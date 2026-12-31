@@ -75,7 +75,7 @@ pub const SWITCH_CONFIG: &str = "/etc/bmcd/switch.json";
 pub const TICK: Duration = Duration::from_secs(1);
 
 /// What a client sees.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct SwitchView {
     /// What the board is running now.
     pub running: SwitchDocument,

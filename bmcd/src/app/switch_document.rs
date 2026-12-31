@@ -526,6 +526,7 @@ pub use crate::app::refusal::Refusal;
 
 /// Something worth saying that is not worth refusing over.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[schemars(rename = "SwitchWarning")]
 pub struct Warning {
     pub port: Option<PortId>,
     pub reason: String,
