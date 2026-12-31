@@ -14,6 +14,7 @@
 //! Routes for legacy API present in versions <= 2.0.0 of the firmware.
 use crate::api::into_legacy_response::LegacyResponse;
 use crate::api::into_legacy_response::{LegacyResult, Null};
+use crate::api::paths;
 use crate::app::bmc_application::NodeInfoUpdate;
 use crate::app::bmc_application::{BmcApplication, UsbConfig};
 use crate::app::bmc_info::{
@@ -41,7 +42,7 @@ use actix_files::file_extension_to_mime;
 use actix_multipart::Multipart;
 use actix_web::guard::{fn_guard, GuardContext};
 use actix_web::http::{header, StatusCode};
-use actix_web::{post, web, HttpRequest, HttpResponse, Responder};
+use actix_web::{post, web, HttpMessage, HttpRequest, HttpResponse, Responder};
 use anyhow::Context;
 use async_compression::Level;
 use humansize::{format_size, DECIMAL};
@@ -97,7 +98,54 @@ pub fn config(cfg: &mut web::ServiceConfig) {
     .service(handle_file_upload)
     .service(cancel_file_upload)
     .service(backup_handler)
-    .service(logout);
+    .service(logout)
+    .service(web::resource("/transfer").route(web::get().to(handle_flash_status)))
+    .service(web::resource("/flash").route(web::post().to(handle_flash_node_path)))
+    .service(web::resource("/firmware/image").route(web::post().to(handle_firmware_image_path)));
+}
+
+async fn handle_flash_node_path(
+    ss: web::Data<StreamingDataService>,
+    bmc: web::Data<BmcApplication>,
+    query: Query,
+    body: web::Bytes,
+    request: HttpRequest,
+) -> HttpResponse {
+    transfer_on_path(ss, bmc, query, &body, &request, "flash").await
+}
+
+async fn handle_firmware_image_path(
+    ss: web::Data<StreamingDataService>,
+    bmc: web::Data<BmcApplication>,
+    query: Query,
+    body: web::Bytes,
+    request: HttpRequest,
+) -> HttpResponse {
+    transfer_on_path(ss, bmc, query, &body, &request, "firmware").await
+}
+
+/// The transfer on a path of its own. It behaves like every other path: the
+/// parameters may be in a form or JSON body, and a refusal is a problem
+/// document. `kind` is set last, so a request cannot name another `type`.
+async fn transfer_on_path(
+    ss: web::Data<StreamingDataService>,
+    bmc: web::Data<BmcApplication>,
+    query: Query,
+    body: &[u8],
+    request: &HttpRequest,
+    kind: &str,
+) -> HttpResponse {
+    let mut params = query.into_inner();
+    if let Err(detail) = paths::merge_body(&mut params, body, request.content_type(), None) {
+        return paths::unwrap(LegacyResponse::bad_request(detail));
+    }
+    params.insert("type".to_string(), kind.to_string());
+    match handle_transfer_request(ss, bmc, web::Query(params)).await {
+        Ok(handle) => HttpResponse::Ok()
+            .content_type("application/json")
+            .body(handle),
+        Err(refusal) => paths::unwrap(refusal),
+    }
 }
 
 /// The value of one query parameter. A `GuardContext` hands out the raw query
@@ -525,7 +573,9 @@ async fn logout(
         .and_then(|value| value.to_str().ok())
         .and_then(crate::authentication::request_policy::bearer_token)
     else {
-        return HttpResponse::BadRequest().body("logout revokes a bearer token");
+        return HttpResponse::BadRequest()
+            .content_type("text/plain; charset=utf-8")
+            .body("logout revokes a bearer token");
     };
     auth.revoke_bearer(token).await;
     HttpResponse::NoContent().finish()
@@ -3321,5 +3371,92 @@ mod test {
             "{message}"
         );
         assert!(message.contains("panicked"), "{message}");
+    }
+
+    /// The transfer paths over HTTP, on the simulated board.
+    #[cfg(feature = "stubbed")]
+    mod transfer_paths {
+        use super::*;
+        use actix_web::test::{call_service, init_service, read_body_json, TestRequest};
+        use actix_web::App;
+
+        async fn answer(request: TestRequest) -> (StatusCode, String, serde_json::Value) {
+            let dir = tempfile::TempDir::with_prefix("transfer-paths").unwrap();
+            let bmc = BmcApplication::for_test(dir.path(), Duration::ZERO).await;
+            let service = web::Data::new(StreamingDataService::new());
+            let app = init_service(
+                App::new()
+                    .app_data(web::Data::new(bmc))
+                    .app_data(service.clone())
+                    .service(web::scope("/api/bmc").configure(config)),
+            )
+            .await;
+            let response = call_service(&app, request.to_request()).await;
+            let status = response.status();
+            let content_type = response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .map(|value| value.to_str().unwrap().to_string())
+                .unwrap_or_default();
+            let body = read_body_json(response).await;
+            service.cancel_all().await;
+            (status, content_type, body)
+        }
+
+        #[actix_web::test]
+        async fn a_refusal_is_a_problem_document() {
+            for (uri, status, detail) in [
+                ("/api/bmc/flash?file=x.img", 400, "Missing `node`"),
+                ("/api/bmc/flash?node=0&file=x.img", 411, "`length`"),
+                ("/api/bmc/firmware/image?park=1", 400, "`file`"),
+                ("/api/bmc/firmware/image?park=1&file=x.tpu", 411, "`length`"),
+            ] {
+                let (code, content_type, body) = answer(TestRequest::post().uri(uri)).await;
+                assert_eq!(code.as_u16(), status, "{uri}");
+                assert_eq!(content_type, "application/problem+json", "{uri}");
+                assert_eq!(body["status"], status, "{uri}");
+                assert!(body["detail"].as_str().unwrap().contains(detail), "{body}");
+            }
+        }
+
+        /// The legacy form keeps the envelope its clients parse.
+        #[actix_web::test]
+        async fn the_legacy_form_keeps_its_envelope() {
+            let (code, content_type, body) =
+                answer(TestRequest::post().uri("/api/bmc?opt=set&type=flash&file=x.img")).await;
+            assert_eq!(code, StatusCode::BAD_REQUEST);
+            assert_eq!(content_type, "application/json");
+            assert_eq!(body["response"][0]["result"], "Missing `node` parameter");
+        }
+
+        #[actix_web::test]
+        async fn parameters_are_taken_from_a_json_or_form_body() {
+            let json = TestRequest::post()
+                .uri("/api/bmc/flash")
+                .set_json(json!({"node": 0, "file": "x.img", "length": 4}));
+            let form = TestRequest::post()
+                .uri("/api/bmc/flash?node=0")
+                .set_form([("file", "x.img"), ("length", "4")]);
+            for request in [json, form] {
+                let (code, content_type, body) = answer(request).await;
+                assert_eq!(code, StatusCode::OK, "{body}");
+                assert_eq!(content_type, "application/json");
+                assert!(body["handle"].is_u64(), "{body}");
+            }
+        }
+
+        /// `type` belongs to the path: a request cannot turn a node flash
+        /// into a firmware upgrade.
+        #[actix_web::test]
+        async fn the_path_decides_the_type() {
+            let (code, _, body) = answer(
+                TestRequest::post()
+                    .uri("/api/bmc/flash?type=firmware")
+                    .set_json(json!({"type": "firmware", "file": "x.tpu"})),
+            )
+            .await;
+            assert_eq!(code, StatusCode::BAD_REQUEST);
+            assert_eq!(body["detail"], "Missing `node` parameter");
+        }
     }
 }

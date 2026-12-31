@@ -309,6 +309,11 @@ fn action_of(method: &Method, path: &str, query: &str) -> String {
     if path == "/api/bmc/authenticate" {
         return "login".to_string();
     }
+    // The path form of `type=firmware`: one name for both, so a log filter
+    // finds either.
+    if path == "/api/bmc/firmware/image" {
+        return "firmware".to_string();
+    }
     if path == "/api/bmc/logout" {
         return "logout".to_string();
     }
@@ -1059,6 +1064,21 @@ mod tests {
     use actix_web::{App, HttpResponse};
     use std::io::Write;
     use std::sync::{Arc, Mutex};
+
+    /// The path forms of the transfer are logged under the name the legacy
+    /// form uses. An unknown name would collapse with every made-up one.
+    #[test]
+    fn the_transfer_paths_have_the_legacy_action_names() {
+        for (path, query, action) in [
+            ("/api/bmc/flash", "", "flash"),
+            ("/api/bmc", "opt=set&type=flash", "flash"),
+            ("/api/bmc/firmware/image", "", "firmware"),
+            ("/api/bmc", "opt=set&type=firmware", "firmware"),
+        ] {
+            assert_eq!(action_of(&Method::POST, path, query), action, "{path}");
+            assert_eq!(collapse_action(action), action, "{path}");
+        }
+    }
 
     #[derive(Clone, Default)]
     struct Captured(Arc<Mutex<Vec<u8>>>);

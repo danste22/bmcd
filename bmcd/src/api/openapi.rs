@@ -61,6 +61,14 @@ fn known_params(alias: &Alias) -> &'static [(&'static str, &'static str)] {
             "alternative_port",
             "routes node 1's USB to the alternative port. Absent, `0`, `false`, `no` and `off` do not. A bare key, an empty value, `1`, `true`, `yes` and `on` do. Anything else is refused",
         )],
+        ("uart", Method::Get) => &[
+            ("node", "0-based node, 0 to 3"),
+            ("encoding", "utf8 (default), utf16, utf16le, utf16be, utf32, utf32le or utf32be"),
+        ],
+        ("uart", Method::Post) => &[
+            ("node", "0-based node, 0 to 3"),
+            ("cmd", "the line to write, without the trailing CR LF the daemon adds"),
+        ],
         ("usb_boot", Method::Post) | ("node_to_msd", Method::Post) => &[("node", "0-based node, 0 to 3")],
         ("cooling", Method::Post) => &[
             ("device", "as reported by GET /cooling"),
@@ -197,16 +205,12 @@ fn one_of_array(name: &str) -> Value {
 /// source, so there is no type to derive a schema from. Listed rather than
 /// left implicit: a test requires every GET alias to be either described or
 /// named here, which is what stops the list quietly growing.
-/// Empty, and meant to stay that way.
 ///
-/// Ten operations sat here until SQU-177: their handlers assembled an answer
-/// with `json!` from several sources, so there was no type to derive a schema
-/// from. Each now has one, reconstructed from what the handler already sent.
-///
-/// The list survives because the test that reads it is what stops a new
-/// undescribed operation appearing quietly. Adding a path here is a
-/// deliberate act with a reason attached; leaving one out fails the build.
-const UNTYPED: &[&str] = &[];
+/// `/uart` GET is text/plain from the serial buffer, not a serde type.
+/// `/usb/node1` GET is `LegacyResponse::ok(route)` with no derived schema.
+/// Adding a path here is a deliberate act with a reason attached; leaving
+/// one out fails the build.
+const UNTYPED: &[&str] = &["/uart", "/usb/node1"];
 
 /// What `PUT` and `validate` on the switch take: a preset or a whole document,
 /// and for `PUT` the two options beside it.
@@ -387,19 +391,105 @@ fn retarget(node: Value) -> Value {
     }
 }
 
+/// The legacy refusal: `{"response":[{"result":"<message>"}]}`.
+fn legacy_error_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": { "response": { "type": "array", "items": {
+            "type": "object",
+            "properties": { "result": { "type": "string" } }
+        }}}
+    })
+}
+
+/// `default` of an operation that refuses in the legacy envelope.
+fn legacy_refusal() -> Value {
+    json!({
+        "description": "A refusal. The body is {\"response\":[{\"result\":\"…\"}]}.",
+        "content": { "application/json": { "schema": legacy_error_schema() } }
+    })
+}
+
+/// A refusal the login check sends, before any handler: plain text.
+fn plain_refusal(description: &str) -> Value {
+    json!({
+        "description": description,
+        "content": { "text/plain": { "schema": { "type": "string" } } }
+    })
+}
+
+fn cross_site_refusal() -> Value {
+    plain_refusal("`Sec-Fetch-Site` is `cross-site` or `same-site`.")
+}
+
+/// `{"handle": N}`, what a transfer answers once it has started.
+fn transfer_handle_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["handle"],
+        "properties": { "handle": { "type": "integer", "minimum": 0 } }
+    })
+}
+
+/// One parameter of the transfer. The legacy operation, `/flash` and
+/// `/firmware/image` all read it from here, so they cannot describe the same
+/// parameter differently.
+fn transfer_param(name: &str, required: bool) -> Value {
+    let description = match name {
+        "node" => "0-based node, 0 to 3.",
+        "file" => {
+            "With `sdcard`: the path relative to the card, as returned by \
+                `GET /api/bmc/sdcard/files`. With `local`: an absolute path on the BMC. \
+                Otherwise a URL starting `http://` or `https://`, or the name of the file to upload. Required."
+        }
+        "sdcard" => {
+            "`1` (or the key with an empty value) reads `file` from the \
+                microSD card. The path is confined to the card: absolute paths, `..`, symlinks \
+                leading out, missing files, directories and an unmounted card are refused with \
+                400. Cannot be combined with `local` or a URL."
+        }
+        "local" => {
+            "Key alone or `1|true|yes|on` (`0|false|no|off` is not local): `file` is an absolute path on the BMC. NOT confined \
+                to the card; use `sdcard` unless you need another place."
+        }
+        "length" => {
+            "Size in bytes of the upload. Required, else 411, unless \
+                `sdcard`, `local` or a URL is used."
+        }
+        "sha256" => {
+            "Hex SHA-256 the image must match, verified as it is read for every source (upload, URL, `local`, `sdcard`); a mismatch fails the transfer."
+        }
+        "skip_crc" => {
+            "Skip verifying the written image. Skipped when present with \
+                an empty value or `1`, `true`, `yes`, `on` (any case); verified when absent or \
+                `0`, `false`, `no`, `off`. Any other value is 400 `Invalid `skip_crc` value`."
+        }
+        "force" => {
+            "On `type=firmware`, when the image is installed rather than parked: \
+                cancels a staged update and then stages this one. Absent, `0`, `false`, `no` and \
+                `off` leave a staged update as a 409. A bare key, an empty value, `1`, `true`, \
+                `yes` and `on` cancel it. Anything else is refused."
+        }
+        "park" => {
+            "On `type=firmware`, writes the image to the card and does not stage it. \
+                Absent, `0`, `false`, `no` and `off` install it. A bare key, an empty value, `1`, \
+                `true`, `yes` and `on` park it. Anything else is refused."
+        }
+        other => panic!("{other} is not a transfer parameter"),
+    };
+    let schema = if name == "node" {
+        json!({ "type": "integer", "minimum": 0, "maximum": 3 })
+    } else {
+        json!({ "type": "string" })
+    };
+    json!({ "name": name, "in": "query", "required": required,
+            "description": description, "schema": schema })
+}
+
 /// `POST /api/bmc?opt=set&type=flash`, which is not a route of its own: it is
 /// the legacy dispatcher's transfer branch, so it is described by hand. Its
 /// `GET` spelling is refused with 405.
 fn flash_path() -> Value {
-    let param = |name: &str, description: &str| {
-        let schema = if name == "node" {
-            json!({ "type": "integer", "minimum": 0, "maximum": 3 })
-        } else {
-            json!({ "type": "string" })
-        };
-        json!({ "name": name, "in": "query", "required": false,
-                "description": description, "schema": schema })
-    };
     let mut post = json!({
         "summary": "Write an image to a node (opt=set&type=flash)",
         "operationId": "legacyFlashNode",
@@ -413,48 +503,37 @@ fn flash_path() -> Value {
             parameter), 411 (an upload without `length`) or 507 (`type=firmware` without \
             `park`: no room to stage the image).",
         "parameters": [
-            param("opt", "`set`"),
-            param("type", "`flash`"),
-            param("node", "0-based node, 0 to 3."),
-            param("file", "With `sdcard`: the path relative to the card, as returned by \
-                `GET /api/bmc/sdcard/files`. With `local`: an absolute path on the BMC. \
-                Otherwise a URL starting `http://` or `https://`, or the name of the file to upload. Required."),
-            param("sdcard", "`1` (or the key with an empty value) reads `file` from the \
-                microSD card. The path is confined to the card: absolute paths, `..`, symlinks \
-                leading out, missing files, directories and an unmounted card are refused with \
-                400. Cannot be combined with `local` or a URL."),
-            param("local", "Key alone or `1|true|yes|on` (`0|false|no|off` is not local): `file` is an absolute path on the BMC. NOT confined \
-                to the card; use `sdcard` unless you need another place."),
-            param("length", "Size in bytes of the upload. Required, else 411, unless \
-                `sdcard`, `local` or a URL is used."),
-            param("sha256", "Hex SHA-256 the image must match, verified as it is read for every source (upload, URL, `local`, `sdcard`); a mismatch fails the transfer."),
-            param("skip_crc", "Skip verifying the written image. Skipped when present with \
-                an empty value or `1`, `true`, `yes`, `on` (any case); verified when absent or \
-                `0`, `false`, `no`, `off`. Any other value is 400 `Invalid `skip_crc` value`."),
-            param("force", "On `type=firmware`, when the image is installed rather than parked: \
-                cancels a staged update and then stages this one. Absent, `0`, `false`, `no` and \
-                `off` leave a staged update as a 409. A bare key, an empty value, `1`, `true`, \
-                `yes` and `on` cancel it. Anything else is refused."),
-            param("park", "On `type=firmware`, writes the image to the card and does not stage it. \
-                Absent, `0`, `false`, `no` and `off` install it. A bare key, an empty value, `1`, \
-                `true`, `yes` and `on` park it. Anything else is refused."),
+            { "name": "opt", "in": "query", "required": true, "description": "`set`",
+              "schema": { "type": "string", "enum": ["set"] } },
+            { "name": "type", "in": "query", "required": true,
+              "description": "`flash`, or `firmware` for the BMC's own image",
+              "schema": { "type": "string", "enum": ["flash", "firmware"] } },
+            // Required on `type=flash` only: `type=firmware` has no node.
+            transfer_param("node", false),
+            transfer_param("file", true),
+            transfer_param("sdcard", false),
+            transfer_param("local", false),
+            transfer_param("length", false),
+            transfer_param("sha256", false),
+            transfer_param("skip_crc", false),
+            transfer_param("force", false),
+            transfer_param("park", false),
         ],
         "responses": {
             "200": { "description": "`{\"handle\": N}`",
                      "content": { "application/json": { "schema": {} } } },
-            "400": { "description": "A parameter is missing, invalid or conflicting." },
-            "411": { "description": "An upload without `length`." },
+            "400": { "description": "A parameter is missing, invalid or conflicting.",
+                     "content": legacy_refusal()["content"].clone() },
+            "411": { "description": "An upload without `length`.",
+                     "content": legacy_refusal()["content"].clone() },
             "507": { "description": "A firmware image to install has nowhere to be staged: \
                 not enough space, or not enough memory to hold it in the RAM disk. Nothing was \
-                received and a staged update is kept. Restart the BMC or insert an SD card." },
-            "default": {
-                "description": "A refusal, RFC 9457.",
-                "content": { "application/problem+json": { "schema": component_ref("Problem") } }
-            }
+                received and a staged update is kept. Restart the BMC or insert an SD card.",
+                "content": legacy_refusal()["content"].clone() },
+            "default": legacy_refusal()
         }
     });
-    post["responses"]["403"] =
-        json!({ "description": "`Sec-Fetch-Site` is `cross-site` or `same-site`." });
+    post["responses"]["403"] = cross_site_refusal();
     json!({ "post": post })
 }
 
@@ -465,7 +544,7 @@ fn session_paths() -> Vec<(String, Value)> {
         "description": "A refusal, RFC 9457.",
         "content": { "application/problem+json": { "schema": component_ref("Problem") } }
     });
-    let cross = json!({ "description": "`Sec-Fetch-Site` is `cross-site` or `same-site`." });
+    let cross = cross_site_refusal();
     let backup_ok = json!({
         "description": "A gzip'd tar of the overlay, streamed. Left out: `etc/shadow`, \
             `etc/shadow-`, `etc/gshadow*`, every `.pem` or `*key*` under `etc/ssl`, the SSH \
@@ -478,8 +557,143 @@ fn session_paths() -> Vec<(String, Value)> {
     });
     let cancel_ok = json!({ "description": "Every transfer in progress is cancelled." });
     let handle = json!([{ "name": "handle", "in": "path", "required": true,
-                          "schema": { "type": "integer" } }]);
+                          "schema": { "type": "integer", "minimum": 0 } }]);
+    let transfer_answers = json!({
+        "200": {
+            "description": "`{\"handle\": N}`, the id to POST the image to: \
+                            /api/bmc/upload/{handle}.",
+            "content": { "application/json": { "schema": transfer_handle_schema() } }
+        },
+        "403": cross.clone(),
+        "411": { "description": "An upload without `length`.",
+                 "content": problem["content"].clone() },
+        "default": problem.clone()
+    });
+    let mut firmware_answers = transfer_answers.clone();
+    firmware_answers["409"] = json!({
+        "description": "Another transfer or install is running, or an update is staged and \
+                        `force` was not sent.",
+        "content": problem["content"].clone()
+    });
+    firmware_answers["507"] = json!({
+        "description": "An image to install has nowhere to be staged. Nothing was received and \
+                        a staged update is kept.",
+        "content": problem["content"].clone()
+    });
     vec![
+        (
+            "/api/bmc/authenticate".to_string(),
+            json!({ "post": {
+                "summary": "Log in and receive a session token",
+                "operationId": "postAuthenticate",
+                "security": [],
+                "requestBody": { "required": true, "content": { "application/json": { "schema": {
+                    "type": "object",
+                    "required": ["username", "password"],
+                    "properties": {
+                        "username": { "type": "string" },
+                        "password": { "type": "string", "format": "password" }
+                    }
+                }}}},
+                "responses": {
+                    "200": {
+                        "description": "A session. `id` is the bearer token; it is also the `X-Auth-Token` header.",
+                        "content": { "application/json": { "schema": {
+                            "type": "object",
+                            "required": ["id", "name", "description", "username"],
+                            "properties": {
+                                "id": { "type": "string" },
+                                "name": { "type": "string" },
+                                "description": { "type": "string" },
+                                "username": { "type": "string" }
+                            }
+                        }}}
+                    },
+                    "400": plain_refusal("The body could not be read or is not the JSON of a login."),
+                    "401": plain_refusal("The user name or the password is wrong."),
+                    "429": plain_refusal("Too many attempts. `Retry-After` is in seconds."),
+                    "default": plain_refusal("A refusal, as plain text.")
+                }
+            } }),
+        ),
+        (
+            "/api/bmc/upload/{handle}".to_string(),
+            json!({ "post": {
+                "summary": "Send the bytes of a transfer started with a handle",
+                "operationId": "postUpload",
+                "parameters": handle.clone(),
+                "requestBody": { "required": true, "content": { "multipart/form-data": { "schema": {
+                    "type": "object",
+                    "required": ["file"],
+                    "properties": { "file": { "type": "string", "format": "binary" } }
+                }}}},
+                "responses": {
+                    "200": { "description": "Received. No body." },
+                    "403": cross.clone(),
+                    "default": legacy_refusal()
+                }
+            } }),
+        ),
+        (
+            "/api/bmc/transfer".to_string(),
+            json!({ "get": {
+                "summary": "The transfer in progress, or Ready",
+                "operationId": "getTransfer",
+                "description": "Legacy form: `GET /api/bmc?opt=get&type=flash`. The same answer \
+                                is `type=firmware`. JSON sent as text/plain, one of: `\"Ready\"`; \
+                                `{\"Transferring\": {id, process_name, size, cancelled, bytes_written}}`; \
+                                `{\"Done\": [{secs, nanos}, bytes]}`; `{\"Error\": \"…\"}`.",
+                "responses": {
+                    "200": {
+                        "description": "The state of the transfer.",
+                        "content": { "text/plain": { "schema": { "type": "string" } } }
+                    },
+                    "default": problem.clone()
+                }
+            } }),
+        ),
+        (
+            "/api/bmc/flash".to_string(),
+            json!({ "post": {
+                "summary": "Write an image to a node",
+                "operationId": "postFlash",
+                "description": "The same handler as `POST /api/bmc?opt=set&type=flash`, whose \
+                                query form stays. The parameters may also be given as a form or \
+                                a JSON body; the query string wins on a clash.",
+                "parameters": [
+                    transfer_param("node", true),
+                    transfer_param("file", true),
+                    transfer_param("sdcard", false),
+                    transfer_param("local", false),
+                    transfer_param("length", false),
+                    transfer_param("sha256", false),
+                    transfer_param("skip_crc", false),
+                ],
+                "responses": transfer_answers
+            } }),
+        ),
+        (
+            "/api/bmc/firmware/image".to_string(),
+            json!({ "post": {
+                "summary": "Upload a firmware image to install or park",
+                "operationId": "postFirmwareImage",
+                "description": "The same handler as `POST /api/bmc?opt=set&type=firmware`, whose \
+                                query form stays. Not `POST /firmware/install`, which stages a \
+                                version from a source. The parameters may also be given as a \
+                                form or a JSON body; the query string wins on a clash.",
+                "parameters": [
+                    transfer_param("file", true),
+                    transfer_param("sdcard", false),
+                    transfer_param("local", false),
+                    transfer_param("length", false),
+                    transfer_param("sha256", false),
+                    transfer_param("skip_crc", false),
+                    transfer_param("force", false),
+                    transfer_param("park", false),
+                ],
+                "responses": firmware_answers
+            } }),
+        ),
         (
             "/api/bmc/backup".to_string(),
             json!({ "post": {
@@ -500,7 +714,7 @@ fn session_paths() -> Vec<(String, Value)> {
                 "security": [{ "bearer": [] }],
                 "responses": {
                     "204": { "description": "The token is revoked." },
-                    "400": { "description": "The request carries no bearer token." },
+                    "400": plain_refusal("The request carries no bearer token."),
                     "403": cross.clone(),
                     "default": problem.clone()
                 }
@@ -540,21 +754,10 @@ fn access_paths() -> Vec<(String, Value)> {
         "description": "A refusal, RFC 9457.",
         "content": { "application/problem+json": { "schema": component_ref("Problem") } }
     });
-    // The legacy refusal: `{"response":[{"result":"<message>"}]}`.
-    let legacy_error = json!({
-        "type": "object",
-        "properties": { "response": { "type": "array", "items": {
-            "type": "object",
-            "properties": { "result": { "type": "string" } }
-        }}}
-    });
-
     // The envelope those four handlers actually return. `problem` stays for
     // storage, whose default is still problem+json.
-    let legacy = json!({
-        "description": "A refusal. The body is {\"response\":[{\"result\":\"…\"}]}.",
-        "content": { "application/json": { "schema": legacy_error.clone() } }
-    });
+    let legacy_error = legacy_error_schema();
+    let legacy = legacy_refusal();
 
     vec![
         (
@@ -1558,6 +1761,14 @@ pub fn document() -> Value {
             // are after the cancel, so a client sees the result without a
             // second request. Refusals are the problem document every
             // operation carries; these two are 409s a client branches on.
+            _ if alias.ty == "uart" && alias.method == Method::Get => {
+                operation["responses"]["200"] = json!({
+                    "description": "What the node wrote since the last read. The path form is \
+                                    text/plain; the legacy form wraps it as \
+                                    {\"response\":[{\"uart\":\"…\"}]}.",
+                    "content": { "text/plain": { "schema": { "type": "string" } } }
+                });
+            }
             _ if alias.ty == "firmware_unstage" => {
                 operation["responses"]["200"]["description"] = json!(
                     "Nothing is staged any more: the same document as `GET /firmware/slots`, \
@@ -1903,9 +2114,14 @@ mod tests {
     /// which is the whole point of the assertion below.
     const NOT_ALIASES: &[(&str, &str)] = &[
         ("/api/bmc", "post"),
+        ("/api/bmc/authenticate", "post"),
         ("/api/bmc/backup", "post"),
         ("/api/bmc/logout", "post"),
+        ("/api/bmc/upload/{handle}", "post"),
         ("/api/bmc/upload/{handle}/cancel", "post"),
+        ("/api/bmc/transfer", "get"),
+        ("/api/bmc/flash", "post"),
+        ("/api/bmc/firmware/image", "post"),
         ("/api/bmc/access", "get"),
         ("/api/bmc/access/password", "post"),
         ("/api/bmc/access/ssh-keys", "get"),
@@ -1965,6 +2181,104 @@ mod tests {
         }
     }
 
+    /// Operations that existed on the wire and were missing from the document,
+    /// plus the path forms added so OpenAPI can name them.
+    #[test]
+    fn the_missing_operations_are_described() {
+        let doc = document();
+        let paths = &doc["paths"];
+
+        let authenticate = &paths["/api/bmc/authenticate"]["post"];
+        assert_eq!(authenticate["security"], json!([]));
+        let login = &authenticate["requestBody"]["content"]["application/json"]["schema"];
+        assert_eq!(login["required"], json!(["username", "password"]));
+
+        let upload = &paths["/api/bmc/upload/{handle}"]["post"];
+        assert!(
+            upload["requestBody"]["content"]
+                .get("multipart/form-data")
+                .is_some(),
+            "upload POST must describe the multipart body beside cancel"
+        );
+
+        assert!(paths["/api/bmc/transfer"].get("get").is_some());
+        assert!(paths["/api/bmc/flash"].get("post").is_some());
+        assert!(paths["/api/bmc/firmware/image"].get("post").is_some());
+        assert!(
+            paths["/api/bmc/firmware/install"].get("post").is_some(),
+            "firmware/image must not replace firmware/install"
+        );
+
+        assert!(paths["/api/bmc/uart"].get("get").is_some());
+        assert!(paths["/api/bmc/uart"].get("post").is_some());
+        assert_eq!(
+            paths["/api/bmc/uart"]["get"]["responses"]["200"]["content"]["text/plain"]["schema"]
+                ["type"],
+            "string"
+        );
+        assert!(paths["/api/bmc/usb/node1"].get("get").is_some());
+        assert!(paths["/api/bmc/usb/node1"].get("post").is_some());
+    }
+
+    fn parameter_names(op: &Value) -> std::collections::BTreeSet<String> {
+        op["parameters"]
+            .as_array()
+            .expect("parameters")
+            .iter()
+            .map(|param| param["name"].as_str().expect("a name").to_string())
+            .collect()
+    }
+
+    /// Without `length` an upload is a 411, so a client generated from a
+    /// document that left it out could not send an image at all. Between them
+    /// the two paths take exactly what the legacy operation takes.
+    /// A status without `content` says that nothing is sent. These all send
+    /// the reason.
+    #[test]
+    fn a_named_refusal_describes_its_body() {
+        let doc = document();
+        for path in [
+            "/api/bmc",
+            "/api/bmc/authenticate",
+            "/api/bmc/backup",
+            "/api/bmc/logout",
+            "/api/bmc/flash",
+            "/api/bmc/firmware/image",
+            "/api/bmc/upload/{handle}",
+            "/api/bmc/upload/{handle}/cancel",
+        ] {
+            let answers = doc["paths"][path]["post"]["responses"].as_object().unwrap();
+            for (status, answer) in answers.iter().filter(|(s, _)| !s.starts_with('2')) {
+                let content = answer["content"].as_object();
+                assert!(content.is_some_and(|c| !c.is_empty()), "{path} {status}");
+            }
+            assert_eq!(
+                answers.get("403").unwrap_or(&plain_refusal(""))["content"]["text/plain"]["schema"]
+                    ["type"],
+                "string",
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_transfer_paths_name_every_parameter_of_the_legacy_form() {
+        let doc = document();
+        let legacy = parameter_names(&doc["paths"]["/api/bmc"]["post"]);
+        let flash = parameter_names(&doc["paths"]["/api/bmc/flash"]["post"]);
+        let firmware = parameter_names(&doc["paths"]["/api/bmc/firmware/image"]["post"]);
+
+        let mut both: std::collections::BTreeSet<_> = flash.union(&firmware).cloned().collect();
+        both.extend(["opt".to_string(), "type".to_string()]);
+        assert_eq!(both, legacy);
+        for name in ["file", "length", "sha256", "sdcard", "local", "skip_crc"] {
+            assert!(flash.contains(name), "/flash has no {name}");
+            assert!(firmware.contains(name), "/firmware/image has no {name}");
+        }
+        assert!(flash.contains("node") && !firmware.contains("node"));
+        assert!(!flash.contains("force") && !flash.contains("park"));
+    }
+
     #[test]
     fn operation_ids_are_unique_and_shaped_for_a_generator() {
         let mut seen = std::collections::HashSet::new();
@@ -1993,6 +2307,26 @@ mod tests {
             }),
             "getMetricsToken"
         );
+
+        // Hand-written operations live outside ALIASES. A collision with an
+        // alias id would generate one client method for two paths.
+        let doc = document();
+        let mut from_doc = std::collections::HashSet::new();
+        for (path, methods) in doc["paths"].as_object().unwrap() {
+            for (method, op) in methods.as_object().unwrap() {
+                let id = op["operationId"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{method} {path} has no operationId"));
+                assert!(
+                    id.chars().all(|c| c.is_ascii_alphanumeric()),
+                    "{method} {path}: {id}"
+                );
+                assert!(
+                    from_doc.insert(id.to_string()),
+                    "duplicate operationId {id} on {method} {path}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2001,7 +2335,15 @@ mod tests {
         for (path, methods) in doc["paths"].as_object().unwrap() {
             // These handlers return LegacyResponse. Everywhere else, a
             // refusal is problem+json.
-            let legacy = path.starts_with("/api/bmc/access")
+            if path == "/api/bmc/authenticate" {
+                // The middleware answers a login, in plain text.
+                let refusal = &methods["post"]["responses"]["default"]["content"];
+                assert_eq!(refusal["text/plain"]["schema"]["type"], "string");
+                continue;
+            }
+            let legacy = path == "/api/bmc"
+                || path == "/api/bmc/upload/{handle}"
+                || path.starts_with("/api/bmc/access")
                 || path.starts_with("/api/bmc/network/switch")
                 || path.starts_with("/api/bmc/network/address")
                 || path.starts_with("/api/bmc/tls/")

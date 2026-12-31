@@ -197,6 +197,20 @@ pub(crate) static ALIASES: &[Alias] = &[
         document_param: None,
         summary: "Everything configured on this board, as one document",
     },
+    Alias {
+        method: Method::Get,
+        path: "/usb/node1",
+        ty: "usb_node1",
+        document_param: None,
+        summary: "Whether node 1 USB goes to the alternative port",
+    },
+    Alias {
+        method: Method::Get,
+        path: "/uart",
+        ty: "uart",
+        document_param: None,
+        summary: "What the node wrote since the last read",
+    },
     // --- act --------------------------------------------------------------
     Alias {
         method: Method::Post,
@@ -239,6 +253,13 @@ pub(crate) static ALIASES: &[Alias] = &[
         ty: "usb_node1",
         document_param: None,
         summary: "Route node 1's USB to the alternative port",
+    },
+    Alias {
+        method: Method::Post,
+        path: "/uart",
+        ty: "uart",
+        document_param: None,
+        summary: "Write a line to a node's serial console",
     },
     Alias {
         method: Method::Post,
@@ -449,7 +470,7 @@ pub(crate) fn merge_body(
 /// The envelope these paths use. The legacy envelope is what the legacy
 /// clients parse and stays exactly as it is; this one is for clients that
 /// read the specification.
-fn unwrap(response: LegacyResponse) -> HttpResponse {
+pub(crate) fn unwrap(response: LegacyResponse) -> HttpResponse {
     match response {
         // A mutation with nothing to say. 204 rather than `"ok"` in a body:
         // the status is the answer, and a client that must parse a string to
