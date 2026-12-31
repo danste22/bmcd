@@ -21,6 +21,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   in a container that sets `BMCD_STUB_CONTAINER=1`: passwords and SSH keys are
   not simulated. The simulated board is kept in `/run/bmcd-sim`, or in the
   directory `BMCD_SIM_ROOT` names.
+- **A stubbed container serves the API without a board.**
+  `Dockerfile.stubbed` builds bmcd with `--features stubbed` and starts it
+  the way the board does, through the real `S94bmcd` and certificate
+  generator from BMC-Firmware. The first start sets `root`'s password;
+  `BMCD_FACTORY_PASSWORD=1` starts on the factory password. This is not a
+  board and not `bmcd-api-mock`.
 
 ### Fixed
 

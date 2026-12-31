@@ -500,7 +500,28 @@ against it.
 A `stubbed` bmcd refuses to start as root: only the board is simulated. The
 password, SSH keys and the daemon's own settings are the real files of the
 computer it runs on. Root may start it only where
-`BMCD_STUB_CONTAINER=1` is set, which is for a container of its own.
+`BMCD_STUB_CONTAINER=1` is set, as the container below does.
+
+The stubbed container runs that build as an API-only BMC. It is not a board,
+and it is not [`bmcd-api-mock`](https://github.com/barrenechea/bmcd-api-mock).
+Board scripts come from BMC-Firmware at the commit in `stubbed/firmware-ref`.
+
+```
+docker build -f Dockerfile.stubbed \
+  --build-context firmware=https://github.com/excavador-turing/BMC-Firmware.git#$(cat stubbed/firmware-ref) \
+  -t bmcd-stubbed .
+docker run --rm -p 127.0.0.1:8443:443 -p 127.0.0.1:9110:9110 bmcd-stubbed
+```
+
+The first start sets `root`'s password to `BMCD_ROOT_PASSWORD`, or
+`turingpi-stub-root` when that is unset. `BMCD_FACTORY_PASSWORD=1` sets
+`turing` instead, and the factory-password gate stays shut until the
+password is changed. `BMCD_BOARD_REVISION` chooses the revision. For a health
+check, `GET http://127.0.0.1:9110/metrics` answers 200 without a login; every
+path under `/api/bmc` but the login answers 401 until there is one. No key or
+password is in the image.
+
+Keep the ports on loopback, as above: the default password is public.
 
 **Clippy is at zero warnings on `hive`, and should stay there.** The three
 warnings inherited from the `v2.3.7` tag — `rand::thread_rng` deprecated twice
