@@ -1,6 +1,7 @@
 #!/bin/sh
 # PID 1 of the stubbed container. Starts the daemon the way the board does,
-# through the real S94bmcd, and stays in front so Docker can stop it.
+# through the real S94bmcd, starts it again when it dies, and stays in front so
+# Docker can stop it.
 set -eu
 
 if [ ! -e /dev/console ]; then
@@ -12,7 +13,7 @@ rm -rf /run/bmcd /run/bmcd.pid
 mkdir -p /run/bmcd-sim
 find /run/bmcd-sim -mindepth 1 -delete
 
-mkdir -p /var/lib/bmcd /etc/ssl/certs /srv/bmcd/www /mnt/overlay
+mkdir -p /etc/ssl/certs /srv/bmcd/www
 : > /run/bmcd-sim/cmdline
 
 # First start: no password is in the image. A later start keeps whatever
@@ -39,12 +40,39 @@ stop() {
     exit 0
 }
 
+alive() {
+    pid=$(cat "$pidfile" 2>/dev/null) && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
 /etc/init.d/S94bmcd start
 
 trap stop TERM INT
 
-# Stay PID 1. `wait` is what lets the trap run on `docker stop`.
+# `wait` is what lets the trap run on `docker stop`. Five failed starts within
+# a minute end the container.
+fails=0
+missing=0
+window_start=$(date +%s)
 while true; do
-    sleep 3600 &
+    sleep 1 &
     wait $! || true
+    # `S94bmcd stop` removes the pidfile, a crash does not. Without one a
+    # reload or a reboot is under way, and only that may start the daemon.
+    if [ ! -e "$pidfile" ]; then
+        missing=$((missing + 1))
+        [ "$missing" -ge 10 ] || continue
+    fi
+    missing=0
+    alive && continue
+    now=$(date +%s)
+    if [ $((now - window_start)) -gt 60 ]; then
+        fails=0
+        window_start=$now
+    fi
+    fails=$((fails + 1))
+    if [ "$fails" -ge 5 ]; then
+        echo "bmcd did not stay up: $fails starts within a minute" >&2
+        exit 1
+    fi
+    /etc/init.d/S94bmcd start || true
 done

@@ -10,7 +10,7 @@ use reqwest::{Method, Response, StatusCode};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Operations the walk does not call, and why. Every other operation of the
 /// OpenAPI document has to be called, so a passing walk hides none.
@@ -39,63 +39,6 @@ const NOT_YET: &[(&str, &[&str])] = &[
             "post /api/bmc/upload/{handle}/cancel",
             "post /api/bmc/usb-boot",
             "post /api/bmc/usb-boot/clear",
-        ],
-    ),
-    (
-        "PR 3: consoles, network and settings",
-        &[
-            "get /api/bmc/access",
-            "delete /api/bmc/access/client-ca",
-            "put /api/bmc/access/client-ca",
-            "post /api/bmc/access/password",
-            "delete /api/bmc/access/ssh-keys",
-            "get /api/bmc/access/ssh-keys",
-            "post /api/bmc/access/ssh-keys",
-            "post /api/bmc/backup",
-            "get /api/bmc/config",
-            "post /api/bmc/config",
-            "get /api/bmc/health",
-            "get /api/bmc/hostname",
-            "post /api/bmc/hostname",
-            "get /api/bmc/info",
-            "post /api/bmc/logout",
-            "get /api/bmc/network",
-            "get /api/bmc/network/address",
-            "put /api/bmc/network/address",
-            "post /api/bmc/network/address/confirm",
-            "get /api/bmc/network/address/limits",
-            "post /api/bmc/network/address/revert",
-            "post /api/bmc/network/address/validate",
-            "post /api/bmc/network/reset",
-            "get /api/bmc/network/switch",
-            "put /api/bmc/network/switch",
-            "post /api/bmc/network/switch/confirm",
-            "get /api/bmc/network/switch/macs",
-            "get /api/bmc/network/switch/metrics",
-            "get /api/bmc/network/switch/presets",
-            "get /api/bmc/network/switch/qos",
-            "post /api/bmc/network/switch/qos",
-            "post /api/bmc/network/switch/revert",
-            "post /api/bmc/network/switch/validate",
-            "get /api/bmc/nodes",
-            "get /api/bmc/ntp",
-            "post /api/bmc/ntp",
-            "get /api/bmc/otlp",
-            "put /api/bmc/otlp",
-            "post /api/bmc/reboot",
-            "post /api/bmc/reload",
-            "post /api/bmc/reset",
-            "get /api/bmc/syslog",
-            "put /api/bmc/syslog",
-            "get /api/bmc/thermal",
-            "delete /api/bmc/tls/acme",
-            "get /api/bmc/tls/acme",
-            "put /api/bmc/tls/acme",
-            "delete /api/bmc/tls/certificate",
-            "get /api/bmc/tls/certificate",
-            "put /api/bmc/tls/certificate",
-            "get /api/bmc/uart",
-            "post /api/bmc/uart",
         ],
     ),
     ("the image runs no collector", &["post /api/bmc/otlp/test"]),
@@ -137,6 +80,21 @@ impl Bmc {
     async fn is_up(&self) -> bool {
         let url = format!("{}/api/bmc/about", self.base);
         self.client.get(url).send().await.is_ok()
+    }
+
+    /// After a request that ends the daemon: until it is gone and back.
+    async fn wait_restart(&self) {
+        let started = Instant::now();
+        let mut was_down = false;
+        while started.elapsed() < Duration::from_secs(30) {
+            let up = self.is_up().await;
+            if up && was_down {
+                return self.sign_in(&password()).await;
+            }
+            was_down |= !up;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the daemon did not restart");
     }
 
     async fn sign_in(&self, password: &str) {
@@ -250,6 +208,13 @@ fn is_legacy() -> bool {
 async fn stubbed_api_walk() {
     let bmc = Bmc::connect(&password()).await;
     walk_board(&bmc).await;
+    walk_consoles(&bmc).await;
+    walk_switch(&bmc).await;
+    walk_address(&bmc).await;
+    walk_settings(&bmc).await;
+    walk_access(&bmc).await;
+    walk_tls(&bmc).await;
+    walk_restarts(&bmc).await;
     bmc.assert_coverage().await;
 }
 
@@ -294,6 +259,378 @@ async fn walk_board(bmc: &Bmc) {
             .await;
         assert_eq!(bmc.get("/api/bmc/cooling").await[0]["speed"], 3);
     }
+}
+
+/// Node 1 has power since [`walk_board`]: it has said so, and it sends back
+/// what it receives.
+async fn walk_consoles(bmc: &Bmc) {
+    let heard = |node: u8, wanted: &'static str| async move {
+        let path = format!("/api/bmc/uart?node={node}");
+        for _ in 0..50 {
+            let text = bmc.send(Method::GET, &path, None).await.text().await;
+            if text.as_ref().is_ok_and(|text| text.contains(wanted)) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("node {node} did not say {wanted}");
+    };
+    heard(0, "stub node 1 ready").await;
+    bmc.post("/api/bmc/uart", json!({"node": 0, "cmd": "over the API"}))
+        .await;
+    heard(0, "over the API").await;
+    let silent = bmc.send(Method::GET, "/api/bmc/uart?node=1", None).await;
+    assert_eq!(silent.text().await.expect("text"), "", "node 2 is off");
+
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+    let url = bmc.base.replacen("https", "wss", 1) + "/api/bmc/serial/ws?node=0";
+    let mut request = url.into_client_request().expect("a request");
+    let token = format!("Bearer {}", bmc.token.borrow());
+    request
+        .headers_mut()
+        .insert("Authorization", token.parse().expect("a header"));
+    let tls = native_tls::TlsConnector::builder()
+        .danger_accept_invalid_certs(true)
+        .build()
+        .expect("tls");
+    let tls = tokio_tungstenite::Connector::NativeTls(tls);
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async_tls_with_config(request, None, false, Some(tls))
+            .await
+            .expect("the console's websocket");
+    socket
+        .send(Message::binary("over the websocket"))
+        .await
+        .expect("send");
+    let mut seen = Vec::new();
+    let answer = async {
+        while !String::from_utf8_lossy(&seen).contains("over the websocket") {
+            let message = socket.next().await.expect("an open socket").expect("data");
+            seen.extend_from_slice(&message.into_data());
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), answer)
+        .await
+        .expect("the node answers on the websocket");
+}
+
+/// The link of a port, as `GET /network` reports it.
+async fn link(bmc: &Bmc, port: &str) -> Value {
+    let network = bmc.get("/api/bmc/network").await;
+    let ports = network["ports"].as_array().expect("ports");
+    let port = ports.iter().find(|entry| entry["name"] == port);
+    port.expect("the port")["link"].clone()
+}
+
+async fn walk_switch(bmc: &Bmc) {
+    const SWITCH: &str = "/api/bmc/network/switch";
+    const CONFIRM: &str = "/api/bmc/network/switch/confirm";
+    for (port, up) in [
+        ("node1", true),
+        ("node2", false),
+        ("ge0", true),
+        ("ge1", false),
+    ] {
+        assert_eq!(link(bmc, port).await, up, "{port}");
+    }
+
+    let presets = bmc.get("/api/bmc/network/switch/presets").await;
+    assert_eq!(presets["presets"][0]["name"], "flat");
+    // Node 2 in a VLAN of its own, which both uplinks carry. They are a loop
+    // without spanning tree.
+    let mut document = presets["presets"][0]["document"].clone();
+    document["vlan_filtering"] = json!(true);
+    document["stp"] = json!(true);
+    document["ports"]["node2"] = json!({"untagged": 20, "tagged": []});
+    for uplink in ["ge0", "ge1"] {
+        document["ports"][uplink]["tagged"] = json!([20]);
+    }
+    let mut proposal = document.clone();
+    bmc.post("/api/bmc/network/switch/validate", proposal.clone())
+        .await;
+    proposal["window_s"] = json!(30);
+
+    bmc.ok(Method::PUT, SWITCH, Some(proposal.clone())).await;
+    assert_eq!(bmc.get(SWITCH).await["running"], document);
+    bmc.post("/api/bmc/network/switch/revert", json!({})).await;
+    assert_eq!(bmc.get(SWITCH).await["running"]["vlan_filtering"], false);
+
+    for (proposal, mode) in [
+        (json!({"preset": "flat", "second_uplink": "lag"}), "lag"),
+        (proposal, "redundant"),
+    ] {
+        let pending = bmc.ok(Method::PUT, SWITCH, Some(proposal)).await;
+        bmc.post(CONFIRM, json!({"token": pending["token"]})).await;
+        assert_eq!(bmc.get(SWITCH).await["confirmed"]["second_uplink"], mode);
+    }
+
+    // A sample is taken every three seconds. Node 1 came up once.
+    let metrics = "/api/bmc/network/switch/metrics";
+    let started = Instant::now();
+    loop {
+        let answer = bmc.send(Method::GET, metrics, None).await;
+        let sample: Value = answer.json().await.unwrap_or_default();
+        if sample["ports"][0]["carrier_changes"] == 1 {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(10), "{sample}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let macs = bmc.get("/api/bmc/network/switch/macs").await;
+    assert_eq!(macs["entries"], json!([]));
+
+    let qos = "/api/bmc/network/switch/qos";
+    let before = bmc.get(qos).await["ports"].clone();
+    let mut limited = before.clone();
+    limited[0]["ingress"] = json!(8000);
+    let test = json!({"action": "test", "ports": limited, "expected_ports": before});
+    let trial = bmc.post(qos, test.clone()).await;
+    assert_eq!(trial["pending"], true);
+    assert_eq!(trial["ports"], limited);
+    bmc.refused(Method::POST, qos, Some(test.clone()), 409)
+        .await;
+    let reverted = bmc
+        .post(qos, json!({"action": "revert", "id": trial["id"]}))
+        .await;
+    assert_eq!(reverted["ports"], before);
+    let trial = bmc.post(qos, test).await;
+    let confirmed = bmc
+        .post(qos, json!({"action": "confirm", "id": trial["id"]}))
+        .await;
+    assert_eq!(confirmed["pending"], false);
+    assert_eq!(confirmed["ports"], limited);
+}
+
+const STATIC_ADDRESS: &str = "192.168.0.8/24";
+
+async fn walk_address(bmc: &Bmc) {
+    const ADDRESS: &str = "/api/bmc/network/address";
+    bmc.get("/api/bmc/network/address/limits").await;
+    let dhcp = json!({"mode": "dhcp"});
+    bmc.post("/api/bmc/network/address/validate", dhcp.clone())
+        .await;
+    let before = bmc.get(ADDRESS).await;
+    assert_eq!(before["live"]["address"], "192.168.0.2/24");
+
+    let fixed = json!({
+        "mode": "static",
+        "address": "192.168.0.8",
+        "prefix": 24,
+        "gateway": "192.168.0.1",
+        "dns": ["192.168.0.1"],
+        "window_s": 30,
+    });
+    let pending = bmc.ok(Method::PUT, ADDRESS, Some(fixed)).await;
+    let token = json!({"token": pending["token"]});
+    bmc.post("/api/bmc/network/address/confirm", token).await;
+    assert_eq!(bmc.get(ADDRESS).await["live"]["address"], STATIC_ADDRESS);
+
+    bmc.ok(Method::PUT, ADDRESS, Some(dhcp)).await;
+    assert_eq!(bmc.get(ADDRESS).await["live"]["address"], "192.168.0.2/24");
+    bmc.post("/api/bmc/network/address/revert", json!({})).await;
+    assert_eq!(bmc.get(ADDRESS).await["live"]["address"], STATIC_ADDRESS);
+
+    bmc.post("/api/bmc/network/reset", json!({})).await;
+}
+
+async fn walk_settings(bmc: &Bmc) {
+    const HOSTNAME: &str = "/api/bmc/hostname";
+    assert_eq!(bmc.get(HOSTNAME).await["hostname"], "turingpi");
+    bmc.post(HOSTNAME, json!({"name": "stub-bmc"})).await;
+    assert_eq!(bmc.get(HOSTNAME).await["hostname"], "stub-bmc");
+
+    bmc.post("/api/bmc/ntp", json!({"servers": "192.0.2.1"}))
+        .await;
+    let source = &bmc.get("/api/bmc/ntp").await["sources"][0];
+    assert_eq!(source["name"], "192.0.2.1");
+    assert_eq!(source["configured"], true);
+    assert_eq!(source["state"], "selected");
+    let clock = &bmc.get("/api/bmc/health").await["clock"];
+    assert_eq!(clock["synchronised"], true);
+
+    let thermal = bmc.get("/api/bmc/thermal").await;
+    let sensors = thermal["sensors"].as_array().expect("sensors");
+    assert_eq!(sensors.is_empty(), is_legacy(), "{thermal}");
+    bmc.get("/api/bmc/nodes").await;
+    let info = bmc.get("/api/bmc/info").await;
+    assert_eq!(info["ip"][0]["ip"], "192.168.0.8");
+
+    let exported = bmc.get("/api/bmc/config").await;
+    assert_eq!(exported["hostname"], "stub-bmc");
+    bmc.post("/api/bmc/config", exported).await;
+    walk_backup(bmc).await;
+
+    let off = json!({"enabled": false, "include_kernel": false});
+    bmc.ok(Method::PUT, "/api/bmc/otlp", Some(off)).await;
+    assert_eq!(bmc.get("/api/bmc/otlp").await["include_kernel"], false);
+    let collector = json!({
+        "enable": true,
+        "host": "192.0.2.10",
+        "port": 514,
+        "protocol": "udp",
+    });
+    bmc.ok(Method::PUT, "/api/bmc/syslog", Some(collector.clone()))
+        .await;
+    assert_eq!(bmc.get("/api/bmc/syslog").await, collector);
+}
+
+/// The archive has what was changed on the simulated board, and no secret.
+async fn walk_backup(bmc: &Bmc) {
+    use std::process::{Command, Stdio};
+    let answer = bmc.send(Method::POST, "/api/bmc/backup", None).await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    let archive = tempfile::NamedTempFile::new().expect("a file");
+    std::fs::write(&archive, answer.bytes().await.expect("an archive")).expect("write");
+    let list = Command::new("tar")
+        .args(["-tzf"])
+        .arg(archive.path())
+        .stderr(Stdio::inherit())
+        .output()
+        .expect("tar");
+    assert!(list.status.success());
+    let names = String::from_utf8_lossy(&list.stdout);
+    let has = |name: &str| names.lines().any(|line| line == name);
+    for changed in [
+        "etc/hostname",
+        "etc/network/interfaces",
+        "etc/bmcd/switch.json",
+        "var/lib/bmcd/bmcd.bin",
+    ] {
+        assert!(has(changed), "{changed} is not in\n{names}");
+    }
+    assert!(
+        !names.contains("shadow") && !names.contains(".pem"),
+        "{names}"
+    );
+}
+
+async fn walk_access(bmc: &Bmc) {
+    const KEYS: &str = "/api/bmc/access/ssh-keys";
+    const KEY: &str = "ssh-ed25519 \
+        AAAAC3NzaC1lZDI1NTE5AAAAIPH7KwYfaifKfl7N/mmX4kw2Fra3juKxoHidpH34Ws6q stub-walk";
+    bmc.get("/api/bmc/access").await;
+    let added = bmc.post(KEYS, json!({"key": KEY})).await;
+    let fingerprint = &added["key"]["fingerprint"];
+    assert_eq!(bmc.get(KEYS).await["keys"][0]["fingerprint"], *fingerprint);
+    bmc.ok(
+        Method::DELETE,
+        KEYS,
+        Some(json!({"fingerprint": fingerprint})),
+    )
+    .await;
+    assert_eq!(bmc.get(KEYS).await["keys"], json!([]));
+
+    const CLIENT_CA: &str = "/api/bmc/access/client-ca";
+    let (authority, _) = certificate();
+    bmc.ok(Method::PUT, CLIENT_CA, Some(json!({"pem": authority})))
+        .await;
+    bmc.ok(Method::DELETE, CLIENT_CA, None).await;
+
+    for (from, to) in [
+        (password(), "twelve-chars!".into()),
+        ("twelve-chars!".into(), password()),
+    ] {
+        let change = json!({
+            "username": "root",
+            "current_password": from,
+            "new_password": to,
+        });
+        bmc.post("/api/bmc/access/password", change).await;
+        bmc.sign_in(&to).await;
+    }
+    bmc.post("/api/bmc/logout", json!({})).await;
+    bmc.refused(Method::GET, "/api/bmc/about", None, 401).await;
+    bmc.sign_in(&password()).await;
+}
+
+async fn walk_tls(bmc: &Bmc) {
+    const ACME: &str = "/api/bmc/tls/acme";
+    const CERTIFICATE: &str = "/api/bmc/tls/certificate";
+    let (certificate, private_key) = certificate();
+    let directory = json!({
+        "directory_url": "https://127.0.0.1:9/dir",
+        "ca_bundle": certificate,
+    });
+    bmc.ok(Method::PUT, ACME, Some(directory)).await;
+    assert_eq!(bmc.get(ACME).await["enabled"], true);
+    bmc.ok(Method::DELETE, ACME, None).await;
+    assert_eq!(bmc.get(ACME).await["enabled"], false);
+
+    assert_eq!(bmc.get(CERTIFICATE).await["source"], "self-signed");
+    let ours = json!({"certificate": certificate, "private_key": private_key});
+    let installed = bmc.ok(Method::PUT, CERTIFICATE, Some(ours)).await;
+    assert_eq!(installed["source"], "installed");
+    // The board's own generator makes the next one.
+    let restored = bmc.ok(Method::DELETE, CERTIFICATE, None).await;
+    assert_eq!(restored["source"], "self-signed");
+    let names = restored["names"].as_array().expect("names");
+    assert!(names.contains(&json!("stub-bmc.local")), "{restored}");
+}
+
+/// A self-signed certificate for `localhost` and its key.
+fn certificate() -> (String, String) {
+    let dir = tempfile::tempdir().expect("a directory");
+    let [key, certificate] = ["key.pem", "cert.pem"].map(|name| dir.path().join(name));
+    let made = std::process::Command::new("openssl")
+        .args("req -x509 -newkey rsa:2048 -days 2 -nodes -subj /CN=localhost".split(' '))
+        .args(["-addext", "subjectAltName=DNS:localhost"])
+        .args(["-addext", "extendedKeyUsage=serverAuth"])
+        .arg("-keyout")
+        .arg(&key)
+        .arg("-out")
+        .arg(&certificate)
+        .output()
+        .expect("openssl");
+    assert!(made.status.success(), "{made:?}");
+    let read = |path| std::fs::read_to_string(path).expect("a PEM file");
+    (read(certificate), read(key))
+}
+
+/// What a reload and a reboot of the BMC keep.
+async fn walk_restarts(bmc: &Bmc) {
+    bmc.post("/api/bmc/reset", json!({"node": 0})).await;
+
+    // A change right before the daemon stops is kept too.
+    let usb = bmc.get("/api/bmc/usb").await;
+    bmc.post("/api/bmc/usb", json!({"node": "2", "mode": "1"}))
+        .await;
+    let changed = bmc.get("/api/bmc/usb").await;
+    assert_ne!(changed, usb);
+    bmc.post("/api/bmc/reload", json!({})).await;
+    bmc.wait_restart().await;
+    assert_eq!(bmc.get("/api/bmc/usb").await, changed);
+    assert_state_is_kept(bmc).await;
+    assert!(!has_booted(bmc).await, "a reload leaves the nodes alone");
+
+    for reboot in [json!({}), json!({"fel": true})] {
+        bmc.post("/api/bmc/reboot", reboot).await;
+        bmc.wait_restart().await;
+        assert_state_is_kept(bmc).await;
+        // v2.4 has no latches: the node lost its power with the BMC, and the
+        // daemon switched it on again.
+        assert_eq!(has_booted(bmc).await, is_legacy());
+    }
+}
+
+/// Whether node 1 has got power since the daemon started.
+async fn has_booted(bmc: &Bmc) -> bool {
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let console = bmc.send(Method::GET, "/api/bmc/uart?node=0", None).await;
+    console.text().await.expect("text").contains("ready")
+}
+
+async fn assert_state_is_kept(bmc: &Bmc) {
+    assert_eq!(bmc.get("/api/bmc/power").await[0]["node1"], "1");
+    assert_eq!(link(bmc, "node1").await, true);
+    let names = bmc.get("/api/bmc/hostname").await;
+    assert_eq!(names["hostname"], "stub-bmc");
+    let address = bmc.get("/api/bmc/network/address").await;
+    assert_eq!(address["live"]["address"], STATIC_ADDRESS);
+    let switch = bmc.get("/api/bmc/network/switch").await;
+    assert_eq!(switch["running"]["ports"]["node2"]["untagged"], 20);
+    let qos = bmc.get("/api/bmc/network/switch/qos").await;
+    assert_eq!(qos["ports"][0]["ingress"], 8000);
 }
 
 /// For a container started with `BMCD_FACTORY_PASSWORD=1`.

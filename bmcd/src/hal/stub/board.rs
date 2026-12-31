@@ -13,7 +13,7 @@ use anyhow::{bail, Context};
 use clap::{Arg, ArgMatches, Command};
 use std::ffi::OsStr;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -21,9 +21,22 @@ use std::sync::Mutex;
 /// Where the simulation keeps sysfs and the rest of the fake board, unless
 /// `BMCD_SIM_ROOT` names another directory.
 const DEFAULT_SIM_ROOT: &str = "/run/bmcd-sim";
-/// What is in the simulation root. A directory with anything else in it is not
-/// one, and `BMCD_SIM_ROOT` must not name it.
-const OURS: [&str; 2] = ["cmdline", "sys"];
+/// What the board keeps in flash: everything under `/etc`. It outlives a power
+/// cut, which [`DEFAULT_SIM_ROOT`] does not. With `BMCD_SIM_ROOT` it is `state`
+/// in that directory.
+const DEFAULT_STATE_DIR: &str = "/var/lib/bmcd-sim";
+
+/// What a boot of the simulated board makes anew, as RAM and the kernel do.
+const VOLATILE: [&str; 10] = [
+    "dev", "net.json", "power", "proc", "qos.json", "reboot", "run", "sys", "usr", "var",
+];
+/// What else is in the simulation root. A directory with anything beyond the
+/// two lists is not one, and `BMCD_SIM_ROOT` must not name it.
+const KEPT: [&str; 4] = ["booted", "calls.log", "cmdline", "state"];
+
+/// What reboots the simulated board. The `shutdown` of the computer it runs on
+/// is never called.
+pub const SHUTDOWN: &str = "/usr/libexec/bmcd-stub/shutdown";
 
 const DEVICE_TREE_MODEL: &str = "/proc/device-tree/model";
 /// Set to `1` by a container made for the stub, where root owns nothing but
@@ -97,9 +110,44 @@ pub fn sim_root() -> PathBuf {
     named_root().unwrap_or_else(|| DEFAULT_SIM_ROOT.into())
 }
 
-/// Where a file of the simulated board is: the same name under [`sim_root`].
+pub fn state_dir() -> PathBuf {
+    named_root().map_or_else(|| DEFAULT_STATE_DIR.into(), |root| root.join("state"))
+}
+
+/// Where a file of the simulated board is: the same name under [`sim_root`],
+/// or under [`state_dir`] for what the board keeps in flash.
 pub fn path(name: &str) -> PathBuf {
-    sim_root().join(name.trim_start_matches('/'))
+    let base = if name.starts_with("/etc/") {
+        state_dir()
+    } else {
+        sim_root()
+    };
+    base.join(name.trim_start_matches('/'))
+}
+
+/// Writes a file of the simulated board, and the directories it needs.
+pub(super) fn write_with_parents(name: &str, text: &str) -> io::Result<()> {
+    let file = path(name);
+    fs::create_dir_all(file.parent().expect("it has a directory"))?;
+    fs::write(file, text)
+}
+
+/// Notes what the daemon asked the board to do, for a person to read.
+pub(super) fn record(what: &str) {
+    let log = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(sim_root().join("calls.log"));
+    if let Ok(mut log) = log {
+        let _ = writeln!(log, "{what}");
+    }
+}
+
+/// The word for the boot ROM. A board that reads it waits for a USB cable; the
+/// simulated one boots as usual.
+pub async fn enter_fel() -> io::Result<()> {
+    record("enter FEL");
+    Ok(())
 }
 
 fn revision() -> Revision {
@@ -176,7 +224,9 @@ pub fn start(arguments: &ArgMatches) -> anyhow::Result<()> {
     if let Some(root) = std::env::var_os("BMCD_SIM_ROOT") {
         name_root(root.into());
     }
-    lay_out(chosen).with_context(|| {
+    // The consoles are this process's, so every start makes them.
+    let laid_out = lay_out(chosen).and_then(|()| super::serial::boot());
+    laid_out.with_context(|| {
         format!(
             "cannot lay out the simulated board in {}; BMCD_SIM_ROOT names another directory",
             sim_root().display()
@@ -186,17 +236,46 @@ pub fn start(arguments: &ArgMatches) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Brings the simulated board to where the daemon finds a real one. After a
+/// plain restart of the daemon that is as it was left. After a reboot, or as
+/// another revision, it is as a boot leaves it.
 fn lay_out(revision: Revision) -> io::Result<()> {
     let root = sim_root();
     fs::create_dir_all(&root)?;
+    fs::create_dir_all(state_dir())?;
     refuse_a_foreign_directory(&root)?;
-    populate_sysfs(revision)
+
+    let booted = root.join("booted");
+    let same_board = fs::read_to_string(&booted).is_ok_and(|was| was.trim() == revision.as_str());
+    if same_board && !root.join("reboot").exists() {
+        return super::net::resume();
+    }
+
+    // From v2.5 latches hold the rails through a reboot of the BMC. A v2.4 has
+    // none, and a board that was not running before has no rail on.
+    let rails = if same_board && !revision.is_legacy() {
+        super::power_controller::rails()
+    } else {
+        0
+    };
+    // The marker goes first and comes back last: a boot that does not get to
+    // its end is done again.
+    remove(&booted)?;
+    for name in VOLATILE {
+        remove(&root.join(name))?;
+    }
+    super::power_controller::set_rails(rails)?;
+    populate_sysfs(revision)?;
+    super::net::boot()?;
+    super::qos::boot()?;
+    name_the_board()?;
+    fs::write(booted, format!("{}\n", revision.as_str()))
 }
 
 fn refuse_a_foreign_directory(root: &Path) -> io::Result<()> {
     for entry in fs::read_dir(root)? {
         let name = entry?.file_name();
-        if !OURS.iter().any(|ours| name == *ours) {
+        if !VOLATILE.iter().chain(&KEPT).any(|ours| name == *ours) {
             return Err(io::Error::other(format!(
                 "it holds {}, which is not the simulation's",
                 name.display()
@@ -204,6 +283,25 @@ fn refuse_a_foreign_directory(root: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Removes a file, a link or a directory. That it is not there is fine.
+fn remove(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// The kernel's name for the board is the one in `/etc/hostname`.
+fn name_the_board() -> io::Result<()> {
+    let stored = path("/etc/hostname");
+    if !stored.exists() {
+        write_with_parents("/etc/hostname", "turingpi\n")?;
+    }
+    write_with_parents("/proc/sys/kernel/hostname", &fs::read_to_string(stored)?)
 }
 
 /// A v2.5 for one test, on its own thread.
@@ -284,7 +382,7 @@ mod tests {
     use super::*;
     use crate::app::cooling_device::{get_cooling_state, set_cooling_state};
     use crate::app::thermal_info::get_thermal_state;
-    use crate::hal::{NodeId, PinController, UsbArchitecture, UsbMode};
+    use crate::hal::{NodeId, PinController, PowerController, UsbArchitecture, UsbMode};
 
     #[tokio::test]
     async fn the_eeprom_names_each_revision() {
@@ -359,9 +457,36 @@ mod tests {
         assert!(hub.set_node1_usb_route(true).is_ok());
     }
 
-    #[test]
-    fn a_directory_that_is_not_the_simulations_is_left_alone() {
+    /// The reboot is the marker the simulated `shutdown` leaves.
+    #[tokio::test]
+    async fn a_reboot_cuts_the_rails_of_a_v24_only() {
+        let _dir = simulated_board();
+        let rails = || {
+            PowerController::new(false)
+                .unwrap()
+                .get_power_node()
+                .unwrap()
+        };
+        for (revision, after_a_reboot) in [(Revision::V24, 0), (Revision::V25, 0b0101)] {
+            lay_out(revision).unwrap();
+            assert_eq!(rails(), 0, "another board has just got power");
+            let power = PowerController::new(revision.is_legacy()).unwrap();
+            power.set_power_node(0b0101, 0b1111).await.unwrap();
+
+            lay_out(revision).unwrap();
+            assert_eq!(rails(), 0b0101, "the daemon restarted, the board did not");
+
+            fs::write(sim_root().join("reboot"), "").unwrap();
+            lay_out(revision).unwrap();
+            assert_eq!(rails(), after_a_reboot, "{revision:?}");
+            assert!(!sim_root().join("reboot").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_directory_that_is_not_the_simulations_is_left_alone() {
         let dir = simulated_board();
+        fs::write(dir.path().join("reboot"), "").unwrap();
         fs::create_dir(dir.path().join("Documents")).unwrap();
         let refusal = lay_out(Revision::V25).unwrap_err().to_string();
         assert!(refusal.contains("Documents"), "{refusal}");

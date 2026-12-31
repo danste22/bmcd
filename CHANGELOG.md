@@ -27,6 +27,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   generator from BMC-Firmware. The first start sets `root`'s password;
   `BMCD_FACTORY_PASSWORD=1` starts on the factory password. This is not a
   board and not `bmcd-api-mock`.
+- **The stubbed container has consoles, a network, TLS and restarts.** A node
+  answers on its console while it has power. Switch, QoS, address and host name
+  can be changed, tried and confirmed without touching the container's own
+  network. Deleting a certificate runs the board's generator, a reload the
+  board's `S94bmcd restart`. Through a reboot the nodes stay on from v2.5; on
+  v2.4 they lose their power and are switched on again.
 
 ### Fixed
 

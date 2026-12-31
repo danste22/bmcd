@@ -34,8 +34,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, OnceLock, PoisonError};
 use std::time::Duration;
-use tokio::fs::OpenOptions;
-use tokio::io::{AsyncRead, AsyncSeek, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncSeek, AsyncWrite};
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, instrument, trace};
@@ -895,14 +894,8 @@ impl BmcApplication {
         tokio::spawn(async {
             sleep(Duration::from_secs(1)).await;
             info!("restarting br0 ethernet adapter");
-            let status = Command::new("sh")
-                .arg("-c")
-                .arg("ifdown br0 && ifup br0")
-                .status()
-                .unwrap();
-
-            if !status.success() {
-                tracing::error!("reset of network interface returned: {}", status);
+            if let Err(e) = crate::hal::restart_br0() {
+                tracing::error!("reset of network interface: {e}");
             }
         });
 
@@ -994,9 +987,7 @@ impl BmcApplication {
 
     pub async fn reboot(&self, fel: bool) -> anyhow::Result<()> {
         if fel {
-            let mut mem = OpenOptions::new().write(true).open("/dev/mem").await?;
-            mem.seek(std::io::SeekFrom::Start(0x0709_0108)).await?;
-            mem.write_u32(0x5AA5_A55A).await?;
+            crate::hal::enter_fel().await?;
             tracing::warn!("system reboot into FEL");
         }
 
@@ -1005,7 +996,9 @@ impl BmcApplication {
             .await
             .unwrap_or_else(|e| tracing::warn!("status_led: {:#}", e));
 
-        Command::new("shutdown").args(["-r", "now"]).spawn()?;
+        Command::new(crate::hal::SHUTDOWN)
+            .args(["-r", "now"])
+            .spawn()?;
         Ok(())
     }
 

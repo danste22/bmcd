@@ -31,6 +31,31 @@ pub fn thermal_class() -> PathBuf {
     root().join("class/thermal")
 }
 
+/// `/sys/class/net`, or the simulated counterpart.
+pub fn net_class() -> PathBuf {
+    root().join("class/net")
+}
+
+/// `/sys/class/ubi`, or the simulated counterpart.
+pub fn ubi_class() -> PathBuf {
+    root().join("class/ubi")
+}
+
+/// `/sys/class/block`, or the simulated counterpart.
+pub fn block_class() -> PathBuf {
+    root().join("class/block")
+}
+
+/// `/sys/class/rtc`, or the simulated counterpart.
+pub fn rtc_class() -> PathBuf {
+    root().join("class/rtc")
+}
+
+/// `/sys/bus/platform/devices`, or the simulated counterpart.
+pub fn platform_devices() -> PathBuf {
+    root().join("bus/platform/devices")
+}
+
 /// Reads one sysfs attribute as trimmed text. A missing file, an unreadable
 /// one, and an empty one are all `None`: sysfs answers a read with an error
 /// for attributes the driver cannot supply right now, and that is a normal

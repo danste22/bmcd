@@ -108,6 +108,9 @@ jsonschema = "0.30"
 tempfile = "3.11"
 # A clock that a test can move, for the waits of the password queue.
 tokio = { version = "1.43.0", features = ["test-util"] }
+# The stubbed walk opens the serial websocket. reqwest has no client for that.
+tokio-tungstenite = { version = "0.26", features = ["native-tls"] }
+native-tls = "0.2"
 
 [features]
 stubbed = []

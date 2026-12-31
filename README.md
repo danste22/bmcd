@@ -481,9 +481,8 @@ cross-builds and would have the job compile OpenSSL from source for nothing.
 A `stubbed` build will also *run* on a workstation, which is how an
 ALPN-shaped or middleware-shaped change gets checked against a real socket
 rather than argued about. It wants a config file pointing at a certificate and
-key of its own, a `www` directory, a writable `/var/lib/bmcd`, and
-`/dev/input/event0` — the front-panel power button; without it the daemon
-starts and only warns.
+key of its own, a `www` directory and a writable `/var/lib/bmcd`. The simulated
+board has no front-panel buttons; the daemon warns about that and starts.
 
 `--board-revision` (or `BMCD_BOARD_REVISION`) chooses the simulated board:
 `v2.4`, `v2.5`, `v2.5.1` or `v2.5.2`. The default is `v2.5`. The flag exists
@@ -522,6 +521,20 @@ path under `/api/bmc` but the login answers 401 until there is one. No key or
 password is in the image.
 
 Keep the ports on loopback, as above: the default password is public.
+
+The nodes have a serial console each: a node says that it is ready when it gets
+power, and sends back what it receives. The switch starts Flat and the BMC's
+address is a DHCP lease, 192.168.0.2. Both can be changed, tried and confirmed,
+and nothing reaches the container's own network. NTP shows one source that is
+in step, and no mDNS or syslog daemon runs. A backup holds the settings that
+were changed, and leaves the same secrets out as on a board.
+
+A reload is the board's own `S94bmcd restart`. A reboot is the same with the
+simulated board started anew: from v2.5 the nodes stay on through it; on v2.4
+they lose their power, and the daemon switches them on again. A restart of the
+container is a power cut for every revision. What a board has in flash stays:
+settings, address, host name, and which nodes were on. What the daemon asked
+the board to do is listed in `/run/bmcd-sim/calls.log`.
 
 **Clippy is at zero warnings on `hive`, and should stay there.** The three
 warnings inherited from the `v2.3.7` tag — `rand::thread_rng` deprecated twice

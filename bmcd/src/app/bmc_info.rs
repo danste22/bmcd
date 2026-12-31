@@ -69,14 +69,9 @@ pub async fn get_primary_info() -> (Option<String>, String) {
     let ip = match ip {
         Some(ip) => Some(ip),
         None => {
-            let addresses: Vec<(String, std::net::Ipv4Addr)> = if_addrs::get_if_addrs()
-                .unwrap_or_default()
+            let addresses: Vec<(String, std::net::Ipv4Addr)> = crate::hal::interface_addresses()
                 .into_iter()
-                .filter(|i| !i.is_loopback())
-                .filter_map(|i| match i.ip() {
-                    std::net::IpAddr::V4(ip) => Some((i.name, ip)),
-                    _ => None,
-                })
+                .filter_map(|(name, ip)| Some((name, ip.parse().ok()?)))
                 .collect();
             fallback_ipv4(&addresses).map(|(name, ip)| {
                 device = Some(name);
@@ -100,30 +95,24 @@ pub struct NetInfo {
 
 pub async fn get_net_interfaces() -> Vec<NetInfo> {
     let mut result = Vec::new();
-    let Some(interfaces) = if_addrs::get_if_addrs().ok() else {
-        return result;
-    };
-
-    for interface in interfaces
-        .iter()
-        .filter(|i| !i.is_loopback() || i.is_link_local())
-    {
-        result.push(NetInfo {
-            device: interface.name.clone(),
-            ip: interface.ip().to_string(),
-            mac: get_mac_address(&interface.name).await,
-        });
+    for (device, ip) in crate::hal::interface_addresses() {
+        let mac = get_mac_address(&device).await;
+        result.push(NetInfo { device, ip, mac });
     }
 
     result
 }
 
 pub async fn get_mac_address(interface: &str) -> String {
-    tokio::fs::read_to_string(format!("/sys/class/net/{}/address", interface))
-        .await
-        .unwrap_or("Unknown".to_owned())
-        .trim_end_matches(['\0', '\n'])
-        .to_string()
+    tokio::fs::read_to_string(
+        crate::app::sysfs::net_class()
+            .join(interface)
+            .join("address"),
+    )
+    .await
+    .unwrap_or("Unknown".to_owned())
+    .trim_end_matches(['\0', '\n'])
+    .to_string()
 }
 
 pub fn get_fs_stat(device: &str) -> anyhow::Result<(u64, u64)> {
