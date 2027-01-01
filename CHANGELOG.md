@@ -10,6 +10,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.62.1] — 2027-01-01
+
 ### Fixed
 
 - **A change made just before the daemon stops is kept.** Node power, USB mode,
