@@ -6,7 +6,7 @@
 
   // devbox.json is left out on purpose: it is the developer's shell. The Rust
   // toolchain is not moved by a bot; the shared file says why.
-  enabledManagers: ["github-actions", "cargo", "custom.regex"],
+  enabledManagers: ["github-actions", "cargo", "docker-compose", "custom.regex"],
 
   // BMC-Firmware hive, the scripts the stubbed image copies. Renovate cannot
   // filter by path, so this runs weekly with the rest of the non-security work.

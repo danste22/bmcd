@@ -14,10 +14,10 @@ use std::time::{Duration, Instant};
 
 /// Operations the walk does not call, and why. Every other operation of the
 /// OpenAPI document has to be called, so a passing walk hides none.
-const NOT_YET: &[(&str, &[&str])] = &[
-    ("the image runs no collector", &["post /api/bmc/otlp/test"]),
-    ("the image runs no CA", &["post /api/bmc/tls/acme/renew"]),
-];
+const NOT_YET: &[(&str, &[&str])] = &[(
+    "they need a server; `stubbed_servers_walk` calls them",
+    &["post /api/bmc/otlp/test", "post /api/bmc/tls/acme/renew"],
+)];
 
 /// A client that is signed in. It notes every operation it calls.
 struct Bmc {
@@ -178,6 +178,20 @@ impl Bmc {
             .expect("an answer");
         assert_eq!(answer.status(), StatusCode::OK, "{start}");
         self.transfer_ends(&start, "Done").await;
+    }
+
+    /// Waits for the CA's answer to the last request for a certificate.
+    async fn issued(&self) {
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(60) {
+            let acme = self.get("/api/bmc/tls/acme").await;
+            if acme["finished"] == acme["requested"] && acme["running"] == false {
+                assert_eq!(acme["last_error"], Value::Null, "{acme}");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        panic!("the CA does not answer");
     }
 
     async fn transfer_ends(&self, what: &str, how: &str) {
@@ -851,4 +865,35 @@ async fn leave_the_factory_password(bmc: &Bmc) {
     bmc.post("/api/bmc/access/password", change).await;
     bmc.sign_in("twelve-chars!").await;
     bmc.get("/api/bmc/about").await;
+}
+
+/// For the containers of `stubbed/compose.yaml`. `BMCD_STUB_CA` is a copy of
+/// the CA's root certificate.
+#[tokio::test]
+#[ignore]
+async fn stubbed_servers_walk() {
+    const ACME: &str = "/api/bmc/tls/acme";
+    const CERTIFICATE: &str = "/api/bmc/tls/certificate";
+    let bmc = Bmc::connect(&password()).await;
+
+    // The name is the board's own. The CA asks for it on port 80.
+    let root = std::env::var("BMCD_STUB_CA").expect("the walk needs BMCD_STUB_CA");
+    let authority = json!({
+        "directory_url": "https://pebble:14000/dir",
+        "ca_bundle": std::fs::read_to_string(root).expect("the CA's certificate"),
+    });
+    bmc.ok(Method::PUT, ACME, Some(authority)).await;
+    bmc.issued().await;
+    let first = bmc.get(CERTIFICATE).await;
+    assert_eq!(first["source"], "acme", "{first}");
+    bmc.post("/api/bmc/tls/acme/renew", json!({})).await;
+    bmc.issued().await;
+    let second = bmc.get(CERTIFICATE).await;
+    assert_eq!(second["source"], "acme");
+    assert_ne!(second, first, "a renewal is a new certificate");
+
+    let export = json!({"enabled": true, "endpoint": "http://collector:4318/v1/logs"});
+    bmc.ok(Method::PUT, "/api/bmc/otlp", Some(export)).await;
+    let outcome = bmc.post("/api/bmc/otlp/test", json!({})).await;
+    assert_eq!(outcome["ok"], true, "{outcome}");
 }

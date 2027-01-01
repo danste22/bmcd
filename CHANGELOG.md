@@ -38,6 +38,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   reboot starts it, and the board's own `S99postupdate` keeps it or goes back.
   A node can be flashed, and `BMCD_STORAGE_FAILED=1` starts a board whose
   storage needs the repair. Nothing is fetched from a network.
+- **CI walks the stubbed container's API as each of the four board revisions**,
+  then from a factory start, through a storage repair, and with a CA and a
+  collector beside it (`stubbed/compose.yaml`). Together the walks call every
+  operation of the API description.
 
 ### Fixed
 

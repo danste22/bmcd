@@ -552,6 +552,31 @@ try the storage repair. The repair restarts the board with empty settings. The
 password is then the factory password `turing`, as on a board, and has to be
 changed first.
 
+With `docker run --rm`, as above, a stopped container is gone. Give it a name
+and leave out `--rm` to keep the board: after `docker stop` and `docker start`
+it has its password, settings, firmware and flashed nodes, like a board after a
+power cut.
+
+`docker compose -f stubbed/compose.yaml up` starts the container with a CA and a
+collector beside it, to try ACME and the log export. The CA is
+[Pebble](https://github.com/letsencrypt/pebble), at `https://pebble:14000/dir`;
+it checks the board on port 80 like any CA. The collector is at
+`http://collector:4318/v1/logs`.
+
+`Cargo CI` walks the whole API as each revision. The walk changes the board, so
+give it a container of its own. `stubbed_factory_walk` and
+`stubbed_storage_repair_walk` are for a container started with
+`BMCD_FACTORY_PASSWORD=1` and `BMCD_STORAGE_FAILED=1`:
+
+```
+BMCD_STUB_URL=https://127.0.0.1:8443 BMCD_STUB_REVISION=v2.5 \
+  cargo test -p bmcd --test stubbed_api -- --ignored --exact stubbed_api_walk
+```
+
+`stubbed_servers_walk` is for the compose file. It reads the CA's root
+certificate from the file that `BMCD_STUB_CA` names:
+`docker compose -f stubbed/compose.yaml cp pebble:/test/certs/pebble.minica.pem ca.pem`.
+
 Two tests run the board's `osunstage` and need a checkout of BMC-Firmware:
 
 ```
