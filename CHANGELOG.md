@@ -34,6 +34,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `GET /access` names the scheme of a session `bearer`, as the daemon does. The
   answers themselves are unchanged. Reported by
   [@danste22](https://github.com/danste22).
+- **The API description marks the fields a handler already requires**, and
+  gives numbers and flags their type. `POST /config` and
+  `POST /firmware/sources` take the document types. Reported by
+  [@danste22](https://github.com/danste22).
+- **A flash or firmware transfer on `POST /api/bmc` answers `{"handle": N}` as
+  `application/json`**, not as `text/plain`. The body is unchanged. Reported by
+  [@danste22](https://github.com/danste22).
+
+### Fixed
+
+- **`POST /api/bmc/firmware/sources` takes the document `GET` answers.** A JSON
+  body with the sources list was refused with 400; only the list wrapped as
+  text in a `sources` field worked, and it still does. Reported by
+  [@danste22](https://github.com/danste22).
 
 ## [2.61.1] — 2026-12-31
 

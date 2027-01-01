@@ -80,8 +80,6 @@ fn known_params(alias: &Alias) -> &'static [(&'static str, &'static str)] {
         ],
         ("hostname", Method::Post) => &[("name", "one DNS label: letters, digits, hyphens; no dots")],
         ("ntp", Method::Post) => &[("servers", "comma-separated, in preference order; empty restores the image's pool")],
-        ("config", Method::Post) => &[("config", "the exported document; a JSON body that is the document itself is accepted as-is")],
-        ("firmware_sources", Method::Post) => &[("sources", "the sources document; a JSON body that is the document itself is accepted as-is")],
         ("firmware_install", Method::Post) => &[
             ("source", "a source id from GET /firmware/sources"),
             ("version", "a version that source offers"),
@@ -98,30 +96,46 @@ fn known_params(alias: &Alias) -> &'static [(&'static str, &'static str)] {
     }
 }
 
-/// Schema for one known parameter. `node` and USB `mode` are integers with
-/// the bounds the daemon enforces; everything else stays a string, as the
-/// handlers still read text.
-fn field_schema(ty: &str, name: &str, description: &str) -> Value {
-    match (ty, name) {
-        (_, "node") => json!({
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 3,
-            "description": description,
-        }),
-        ("usb", "mode") => json!({
-            "type": "integer",
-            "enum": [0, 1, 2, 4, 5, 6],
-            "description": description,
-        }),
-        _ => json!({ "type": "string", "description": description }),
+/// Fields the handler already refuses when they are absent. A body with one
+/// of these is described as required. The daemon also finds them in the query
+/// string, which the body's description says.
+fn required_fields(alias: &Alias) -> &'static [&'static str] {
+    match (alias.ty, alias.method) {
+        ("hostname", Method::Post) => &["name"],
+        // `speed` is only read when `mode` is not `auto`.
+        ("cooling", Method::Post) => &["device"],
+        ("ntp", Method::Post) => &["servers"],
+        ("firmware_install", Method::Post) => &["source", "version"],
+        ("usb", Method::Post) => &["node", "mode"],
+        ("reset", Method::Post)
+        | ("usb_boot", Method::Post)
+        | ("node_to_msd", Method::Post)
+        | ("uart", Method::Get) => &["node"],
+        ("uart", Method::Post) => &["node", "cmd"],
+        _ => &[],
     }
 }
 
-fn query_schema(ty: &str, name: &str) -> Value {
+/// The type of one alias parameter, with the bounds the daemon enforces.
+///
+/// A flag is a boolean. The daemon reads more than `true` and `false` (see
+/// its description), but those two are all a client needs to send.
+fn param_schema(ty: &str, name: &str) -> Value {
     match (ty, name) {
         (_, "node") => json!({ "type": "integer", "minimum": 0, "maximum": 3 }),
         ("usb", "mode") => json!({ "type": "integer", "enum": [0, 1, 2, 4, 5, 6] }),
+        ("cooling", "speed") => json!({ "type": "integer", "minimum": 0 }),
+        ("cooling", "mode") => json!({ "type": "string", "enum": ["auto", "manual"] }),
+        ("power", "node1" | "node2" | "node3" | "node4") => {
+            json!({ "type": "integer", "enum": [0, 1] })
+        }
+        ("uart", "encoding") => json!({
+            "type": "string",
+            "enum": ["utf8", "utf16", "utf16le", "utf16be", "utf32", "utf32le", "utf32be"]
+        }),
+        (_, "refresh" | "fel" | "alternative_port" | "force" | "allow_downgrade") => {
+            json!({ "type": "boolean" })
+        }
         _ => json!({ "type": "string" }),
     }
 }
@@ -387,6 +401,12 @@ fn components() -> serde_json::Map<String, Value> {
             )),
         ),
         (
+            "AddressDocument",
+            serde_json::to_value(schemars::schema_for!(
+                crate::app::address_document::AddressDocument
+            )),
+        ),
+        (
             "QosState",
             serde_json::to_value(schemars::schema_for!(crate::app::switch_qos::QosState)),
         ),
@@ -543,10 +563,12 @@ fn transfer_param(name: &str, required: bool) -> Value {
         }
         other => panic!("{other} is not a transfer parameter"),
     };
-    let schema = if name == "node" {
-        json!({ "type": "integer", "minimum": 0, "maximum": 3 })
-    } else {
-        json!({ "type": "string" })
+    let schema = match name {
+        "node" => json!({ "type": "integer", "minimum": 0, "maximum": 3 }),
+        "length" => json!({ "type": "integer", "format": "int64", "minimum": 0 }),
+        "sha256" => json!({ "type": "string", "pattern": "^[0-9a-fA-F]{64}$" }),
+        "sdcard" | "local" | "skip_crc" | "force" | "park" => json!({ "type": "boolean" }),
+        _ => json!({ "type": "string" }),
     };
     json!({ "name": name, "in": "query", "required": required,
             "description": description, "schema": schema })
@@ -587,7 +609,7 @@ fn flash_path() -> Value {
         ],
         "responses": {
             "200": { "description": "`{\"handle\": N}`",
-                     "content": { "text/plain": { "schema": { "type": "string" } } } },
+                     "content": { "application/json": { "schema": transfer_handle_schema() } } },
             "400": { "description": "A parameter is missing, invalid or conflicting.",
                      "content": legacy_refusal()["content"].clone() },
             "411": { "description": "An upload without `length`.",
@@ -1259,19 +1281,28 @@ fn access_paths() -> Vec<(String, Value)> {
                                     Any other failure is a 500 whose message is the command that \
                                     failed and what it printed.",
                     "requestBody": { "required": true, "content": { "application/json": { "schema": json!({
-                        "type": "object",
                         "description": "An address document, plus an optional window_s and an \
                                         optional replace_hand_written.",
-                        "properties": {
-                            "window_s": { "type": "integer" },
-                            "replace_hand_written": {
-                                "type": "boolean",
-                                "default": false,
-                                "description": "Agree to replace a hand-written \
-                                                /etc/network/interfaces on confirm. A copy is \
-                                                kept."
+                        "allOf": [
+                            component_ref("AddressDocument"),
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "window_s": {
+                                        "type": "integer",
+                                        "minimum": 0,
+                                        "description": "Seconds to wait for a confirmation; the board's default when absent."
+                                    },
+                                    "replace_hand_written": {
+                                        "type": "boolean",
+                                        "default": false,
+                                        "description": "Agree to replace a hand-written \
+                                                        /etc/network/interfaces on confirm. A copy is \
+                                                        kept."
+                                    }
+                                }
                             }
-                        }
+                        ]
                     })}}},
                     "responses": {
                         "202": { "description": "Applied, and waiting: token, applied_at, window_s.",
@@ -1337,10 +1368,7 @@ fn access_paths() -> Vec<(String, Value)> {
                                     network or broadcast address -- and warnings for what it would \
                                     apply but you should hear: no gateway, no resolver. Changes \
                                     nothing; a refusal comes back inside a 200.",
-                    "requestBody": { "required": true, "content": { "application/json": { "schema": json!({
-                        "type": "object",
-                        "description": "An address document."
-                    })}}},
+                    "requestBody": { "required": true, "content": { "application/json": { "schema": component_ref("AddressDocument") }}},
                     "responses": {
                         "200": { "description": "The verdict: document, refusal, warnings.",
                                  "content": { "application/json": { "schema": component_ref("AddressVerdict") } } },
@@ -1794,34 +1822,57 @@ pub fn document() -> Value {
             }
         });
 
+        let required: Vec<&str> = required_fields(alias).to_vec();
         if alias.method == Method::Get {
             let query: Vec<Value> = params
                 .iter()
                 .map(|(name, description)| {
-                    json!({ "name": name, "in": "query", "required": false,
-                            "description": description, "schema": query_schema(alias.ty, name) })
+                    json!({ "name": name, "in": "query", "required": required.contains(name),
+                            "description": description, "schema": param_schema(alias.ty, name) })
                 })
                 .collect();
             if !query.is_empty() {
                 operation["parameters"] = Value::Array(query);
             }
+        } else if let Some(document) = alias.document_param {
+            let schema = match document {
+                "config" => component_ref("ConfigExport"),
+                "sources" => component_ref("Sources"),
+                other => panic!("undocumented document_param {other}"),
+            };
+            operation["requestBody"] = json!({
+                "required": true,
+                "description": format!(
+                    "The document itself as JSON, as the `GET` answers it. A form body \
+                     (`application/x-www-form-urlencoded`) is also accepted, with the JSON \
+                     document as text in the field `{document}`. The legacy form takes it the \
+                     same way, as one parameter."
+                ),
+                "content": { "application/json": { "schema": schema } }
+            });
         } else {
             let properties: serde_json::Map<String, Value> = params
                 .iter()
                 .map(|(name, description)| {
-                    (name.to_string(), field_schema(alias.ty, name, description))
+                    let mut schema = param_schema(alias.ty, name);
+                    schema["description"] = json!(description);
+                    (name.to_string(), schema)
                 })
                 .collect();
+            let mut schema = json!({
+                "type": "object",
+                "properties": properties,
+                "additionalProperties": true
+            });
+            if !required.is_empty() {
+                schema["required"] = json!(required);
+            }
             operation["requestBody"] = json!({
-                "required": false,
+                "required": !required.is_empty(),
                 "description": "Parameters may also be given in the query string; the query string wins on a clash.",
                 "content": {
-                    "application/x-www-form-urlencoded": {
-                        "schema": { "type": "object", "properties": properties, "additionalProperties": true }
-                    },
-                    "application/json": {
-                        "schema": { "type": "object", "properties": properties, "additionalProperties": true }
-                    }
+                    "application/x-www-form-urlencoded": { "schema": schema.clone() },
+                    "application/json": { "schema": schema }
                 }
             });
         }
@@ -2819,6 +2870,102 @@ mod tests {
         ] {
             assert!(components.contains_key(name), "missing component {name}");
         }
+    }
+
+    /// Every parameter whose text says it is a flag is a boolean, on the
+    /// aliases and on the transfer alike.
+    #[test]
+    fn flags_are_booleans_and_sizes_are_integers() {
+        let is_flag = |text: &str| text.contains("`false`") || text.contains("|true|");
+        for alias in ALIASES {
+            for (name, text) in known_params(alias) {
+                let flag = param_schema(alias.ty, name)["type"] == "boolean";
+                assert_eq!(flag, is_flag(text), "{} {name}", alias.path);
+            }
+        }
+        let doc = document();
+        for path in ["/api/bmc", "/api/bmc/flash", "/api/bmc/firmware/image"] {
+            for param in doc["paths"][path]["post"]["parameters"].as_array().unwrap() {
+                let expected = match param["name"].as_str().unwrap() {
+                    "sdcard" | "local" | "skip_crc" | "force" | "park" => "boolean",
+                    "node" | "length" => "integer",
+                    _ => "string",
+                };
+                assert_eq!(param["schema"]["type"], expected, "{path} {param}");
+            }
+        }
+    }
+
+    #[test]
+    fn request_bodies_name_required_fields_and_the_handle_is_json() {
+        let doc = document();
+        let required = |path: &str| {
+            doc["paths"][path]["post"]["requestBody"]["content"]["application/json"]["schema"]
+                ["required"]
+                .clone()
+        };
+        assert_eq!(required("/api/bmc/hostname"), json!(["name"]));
+        assert_eq!(required("/api/bmc/ntp"), json!(["servers"]));
+        assert_eq!(
+            required("/api/bmc/firmware/install"),
+            json!(["source", "version"])
+        );
+        assert_eq!(required("/api/bmc/usb"), json!(["node", "mode"]));
+        assert_eq!(
+            doc["paths"]["/api/bmc/config"]["post"]["requestBody"]["content"]["application/json"]
+                ["schema"]["$ref"],
+            "#/components/schemas/ConfigExport"
+        );
+        assert_eq!(
+            doc["paths"]["/api/bmc/firmware/sources"]["post"]["requestBody"]["content"]
+                ["application/json"]["schema"]["$ref"],
+            "#/components/schemas/Sources"
+        );
+
+        // A form body is accepted too, but not in the shape of the schema, so
+        // the description says it and `content` does not.
+        for (path, field) in [("config", "config"), ("firmware/sources", "sources")] {
+            let body = &doc["paths"][format!("/api/bmc/{path}")]["post"]["requestBody"];
+            let text = body["description"].as_str().unwrap();
+            assert!(text.contains("application/x-www-form-urlencoded"), "{path}");
+            assert!(text.contains(&format!("field `{field}`")), "{path}");
+        }
+
+        let address = &doc["paths"]["/api/bmc/network/address"]["put"]["requestBody"]["content"]
+            ["application/json"]["schema"]["allOf"];
+        assert_eq!(address[0]["$ref"], "#/components/schemas/AddressDocument");
+
+        let handle = |path: &str| {
+            doc["paths"][path]["post"]["responses"]["200"]["content"]["application/json"]["schema"]
+                .clone()
+        };
+        for path in ["/api/bmc/flash", "/api/bmc/firmware/image", "/api/bmc"] {
+            assert_eq!(handle(path)["required"], json!(["handle"]), "{path}");
+            assert_eq!(
+                handle(path)["properties"]["handle"]["type"],
+                "integer",
+                "{path}"
+            );
+        }
+        assert_eq!(required("/api/bmc/cooling"), json!(["device"]));
+        assert_eq!(
+            doc["paths"]["/api/bmc/network/address/validate"]["post"]["requestBody"]["content"]
+                ["application/json"]["schema"]["$ref"],
+            "#/components/schemas/AddressDocument"
+        );
+        // A body is required exactly when one of its fields is.
+        for alias in ALIASES.iter().filter(|alias| alias.method == Method::Post) {
+            let body = &doc["paths"][format!("/api/bmc{}", alias.path)]["post"]["requestBody"];
+            let needed = alias.document_param.is_some() || !required_fields(alias).is_empty();
+            assert_eq!(body["required"], needed, "{}", alias.path);
+        }
+        let flash_file = doc["paths"]["/api/bmc/flash"]["post"]["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "file")
+            .unwrap();
+        assert_eq!(flash_file["required"], true);
     }
 
     /// A `$ref` that points at nothing renders as an empty box in every

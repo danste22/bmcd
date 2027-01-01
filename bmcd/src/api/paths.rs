@@ -437,7 +437,9 @@ pub(crate) fn merge_body(
                 return Err("the JSON body must be an object".to_string());
             };
             match document_param {
-                Some(key) if !members.contains_key(key) => {
+                // The sources document has a member called `sources` too: a
+                // list there is the document, anything else is the wrapper.
+                Some(key) if members.get(key).is_none_or(serde_json::Value::is_array) => {
                     let document = serde_json::Value::Object(members);
                     HashMap::from([(key.to_string(), document.to_string())])
                 }
@@ -530,6 +532,19 @@ mod tests {
         assert_eq!(p["extra"], "1");
     }
 
+    /// The form body the API description names for the two documents.
+    #[test]
+    fn a_form_body_carries_a_document_as_text_in_its_field() {
+        let p = merged(
+            &[],
+            "sources=%7B%22sources%22%3A%5B%5D%7D",
+            "application/x-www-form-urlencoded",
+            Some("sources"),
+        )
+        .expect("merges");
+        assert_eq!(p["sources"], r#"{"sources":[]}"#);
+    }
+
     #[test]
     fn a_json_body_stringifies_scalars_because_the_handlers_read_text() {
         let p = merged(
@@ -551,10 +566,6 @@ mod tests {
     #[test]
     fn a_bare_document_is_wrapped_in_its_parameter() {
         let doc = r#"{"sources":[{"id":"fork","kind":"github"}]}"#;
-        // Not wrapped: `sources` here is the document's own top-level key,
-        // which happens to match. That is the ambiguous case, and it must
-        // still be treated as already-wrapped only when the value is a
-        // string -- so test the unambiguous shape first.
         let p = merged(
             &[],
             r#"{"format_version":1,"hostname":"a"}"#,
@@ -569,6 +580,38 @@ mod tests {
         let wrapped = format!(r#"{{"sources": {}}}"#, serde_json::to_string(doc).unwrap());
         let p = merged(&[], &wrapped, "application/json", Some("sources")).expect("merges");
         assert_eq!(p["sources"], doc);
+        // Wrapped without the escaping: accepted before, and still.
+        let p = merged(
+            &[],
+            &format!(r#"{{"sources": {doc}}}"#),
+            "application/json",
+            Some("sources"),
+        )
+        .expect("merges");
+        assert_eq!(p["sources"], doc);
+    }
+
+    /// What `GET /firmware/sources` answers can be sent back. The document's
+    /// own `sources` list was taken for the wrapper, and every such request
+    /// was a 400.
+    #[test]
+    fn the_sources_document_can_be_sent_back_as_it_was_read() {
+        use crate::app::firmware_sources::{Source, SourceKind, Sources};
+        let read = Sources {
+            sources: vec![Source {
+                id: "fork".into(),
+                kind: SourceKind::Github,
+                label: "this fork".into(),
+                location: "excavador-turing/BMC-Firmware".into(),
+                enabled: true,
+            }],
+        };
+        for sources in [read, Sources { sources: vec![] }] {
+            let body = serde_json::to_string(&sources).unwrap();
+            let p = merged(&[], &body, "application/json", Some("sources")).expect("merges");
+            let parsed: Sources = serde_json::from_str(&p["sources"]).expect("the document");
+            assert_eq!(parsed, sources);
+        }
     }
 
     #[test]

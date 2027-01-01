@@ -141,9 +141,7 @@ async fn transfer_on_path(
     }
     params.insert("type".to_string(), kind.to_string());
     match handle_transfer_request(ss, bmc, web::Query(params)).await {
-        Ok(handle) => HttpResponse::Ok()
-            .content_type("application/json")
-            .body(handle),
+        Ok(answer) => answer,
         Err(refusal) => paths::unwrap(refusal),
     }
 }
@@ -1594,7 +1592,7 @@ async fn handle_transfer_request(
     ss: web::Data<StreamingDataService>,
     bmc: web::Data<BmcApplication>,
     query: Query,
-) -> LegacyResult<String> {
+) -> Result<HttpResponse, LegacyResponse> {
     let park = flag(&query, "park")?;
     let (process_name, upgrade_command) = match query.get("type").map(|c| c.as_str()) {
         // Park the image instead of installing it: write it to the card and
@@ -1680,8 +1678,7 @@ async fn handle_transfer_request(
     } else {
         ss.request_transfer(transfer_request.try_into()?).await?
     };
-    let json = json!({"handle": handle});
-    Ok(json.to_string())
+    Ok(HttpResponse::Ok().json(json!({"handle": handle})))
 }
 
 /// An image with nowhere to be staged is a 507: the request is well formed,
@@ -3429,6 +3426,19 @@ mod test {
             assert_eq!(code, StatusCode::BAD_REQUEST);
             assert_eq!(content_type, "application/json");
             assert_eq!(body["response"][0]["result"], "Missing `node` parameter");
+        }
+
+        /// The same body as before; it used to be labelled `text/plain`.
+        #[actix_web::test]
+        async fn the_legacy_form_answers_the_handle_as_json() {
+            let (code, content_type, body) = answer(
+                TestRequest::post().uri("/api/bmc?opt=set&type=flash&node=0&file=x.img&length=4"),
+            )
+            .await;
+            assert_eq!(code, StatusCode::OK, "{body}");
+            assert_eq!(content_type, "application/json");
+            assert!(body["handle"].is_u64(), "{body}");
+            assert_eq!(body.as_object().unwrap().len(), 1, "{body}");
         }
 
         #[actix_web::test]
