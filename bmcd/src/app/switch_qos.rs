@@ -11,17 +11,26 @@ use std::{fs, path::Path};
 const PERSIST: &str = "/etc/tp2/qos.conf";
 const PORTS: [&str; 6] = ["node1", "node2", "node3", "node4", "ge0", "ge1"];
 const LOW_UPLINK_RATE: u32 = 10_000; // kbit/s
+const MAX_RATE: u32 = 1_000_000; // kbit/s
+const MAX_PRIORITY: u8 = 7;
 const LOW_UPLINK_REFUSAL: &str =
     "A nonzero ingress or egress limit below 10000 kbit/s on ge0 or ge1 can block remote access. \
      Set allow_low_uplink_rates to true to acknowledge this risk and test the policy.";
 
+/// One port's policy, in the request and in the state.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "QosPort")]
 pub(crate) struct QosPort {
+    #[schemars(extend("enum" = PORTS))]
     pub name: String,
+    /// kbit/s into the switch; 0 is no limit.
+    #[schemars(range(max = MAX_RATE))]
     pub ingress: u32,
+    /// kbit/s out of the switch; 0 is no limit.
+    #[schemars(range(max = MAX_RATE))]
     pub egress: u32,
+    #[schemars(range(max = MAX_PRIORITY))]
     pub priority: u8,
 }
 #[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
@@ -78,7 +87,10 @@ fn defaults() -> Vec<QosPort> {
 fn valid_request(ports: &[QosPort]) -> bool {
     ports.len() == PORTS.len()
         && ports.iter().enumerate().all(|(i, p)| {
-            p.name == PORTS[i] && p.ingress <= 1_000_000 && p.egress <= 1_000_000 && p.priority <= 7
+            p.name == PORTS[i]
+                && p.ingress <= MAX_RATE
+                && p.egress <= MAX_RATE
+                && p.priority <= MAX_PRIORITY
         })
 }
 

@@ -36,9 +36,42 @@ use std::path::Path;
 
 pub const SOURCES_PATH: &str = "/mnt/overlay/firmware-sources.json";
 
+/// Turns the `oneOf` of single constants that schemars derives from an enum
+/// with documented variants into one string `enum`, which generators read as
+/// an enum. The values still come from the Rust type. What each variant says
+/// moves into the description.
+fn constants_to_enum(schema: &mut schemars::Schema) {
+    let Some(arms) = schema.get("oneOf").and_then(|arms| arms.as_array()) else {
+        return;
+    };
+    let Some(values) = arms
+        .iter()
+        .map(|arm| arm.get("const")?.as_str())
+        .collect::<Option<Vec<_>>>()
+    else {
+        return;
+    };
+    let mut description = schema
+        .get("description")
+        .and_then(|text| text.as_str())
+        .unwrap_or_default()
+        .to_string();
+    for (value, arm) in values.iter().zip(arms) {
+        if let Some(text) = arm.get("description").and_then(|text| text.as_str()) {
+            description.push_str(&format!("\n\n`{value}`: {text}"));
+        }
+    }
+    let values = serde_json::json!(values);
+    schema.remove("oneOf");
+    schema.insert("type".to_string(), "string".into());
+    schema.insert("enum".to_string(), values);
+    schema.insert("description".to_string(), description.into());
+}
+
 /// Where a source's images come from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
+#[schemars(transform = constants_to_enum)]
 pub enum SourceKind {
     /// A GitHub repository, `owner/repo`. Checksums are published and checked.
     Github,

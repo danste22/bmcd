@@ -319,6 +319,12 @@ fn components() -> serde_json::Map<String, Value> {
             serde_json::to_value(schemars::schema_for!(crate::app::firmware_sources::Sources)),
         ),
         (
+            "SourceKind",
+            serde_json::to_value(schemars::schema_for!(
+                crate::app::firmware_sources::SourceKind
+            )),
+        ),
+        (
             "UpdateCheck",
             serde_json::to_value(schemars::schema_for!(crate::app::update_check::UpdateCheck)),
         ),
@@ -831,15 +837,10 @@ fn session_paths() -> Vec<(String, Value)> {
 /// Storage's default stays problem+json; its named errors already name the
 /// legacy envelope.
 fn access_paths() -> Vec<(String, Value)> {
-    let qos_ports = json!({ "type": "array", "minItems": 6, "maxItems": 6, "items": {
-        "type": "object", "required": ["name", "ingress", "egress", "priority"],
-        "properties": {
-            "name": { "enum": ["node1", "node2", "node3", "node4", "ge0", "ge1"] },
-            "ingress": { "type": "integer", "minimum": 0, "maximum": 1000000 },
-            "egress": { "type": "integer", "minimum": 0, "maximum": 1000000 },
-            "priority": { "type": "integer", "minimum": 0, "maximum": 7 }
-        }
-    }});
+    let qos_ports = json!({
+        "type": "array", "minItems": 6, "maxItems": 6,
+        "items": component_ref("QosPort")
+    });
     let problem = json!({
         "description": "A refusal, RFC 9457.",
         "content": { "application/problem+json": { "schema": component_ref("Problem") } }
@@ -2966,6 +2967,51 @@ mod tests {
             .find(|p| p["name"] == "file")
             .unwrap();
         assert_eq!(flash_file["required"], true);
+    }
+
+    #[test]
+    fn source_kind_is_a_string_enum_and_qos_port_is_one_component() {
+        let doc = document();
+        let kind = &doc["components"]["schemas"]["SourceKind"];
+        assert_eq!(kind["type"], "string", "{kind}");
+        assert!(kind.get("oneOf").is_none(), "{kind}");
+
+        // Derived from the Rust enum, spelled as serde spells it.
+        use crate::app::firmware_sources::SourceKind;
+        let kinds = [SourceKind::Github, SourceKind::Http, SourceKind::Local];
+        assert_eq!(kind["enum"], json!(kinds));
+        assert!(
+            kind["description"].as_str().unwrap().contains("`http`: "),
+            "{kind}"
+        );
+
+        let qos = &doc["components"]["schemas"]["QosPort"];
+        let properties = &qos["properties"];
+        assert_eq!(properties["name"]["type"], "string");
+        assert_eq!(
+            properties["name"]["enum"],
+            json!(["node1", "node2", "node3", "node4", "ge0", "ge1"])
+        );
+        for (field, max) in [
+            ("ingress", 1_000_000),
+            ("egress", 1_000_000),
+            ("priority", 7),
+        ] {
+            assert_eq!(properties[field]["type"], "integer", "{field}");
+            assert_eq!(properties[field]["minimum"], 0, "{field}");
+            assert_eq!(properties[field]["maximum"], max, "{field}");
+        }
+        assert_eq!(
+            qos["required"],
+            json!(["name", "ingress", "egress", "priority"])
+        );
+        let items = &doc["paths"]["/api/bmc/network/switch/qos"]["post"]["requestBody"]["content"]
+            ["application/json"]["schema"]["properties"]["ports"]["items"]["$ref"];
+        assert_eq!(items, "#/components/schemas/QosPort");
+        let expected = &doc["paths"]["/api/bmc/network/switch/qos"]["post"]["requestBody"]
+            ["content"]["application/json"]["schema"]["properties"]["expected_ports"]["items"]
+            ["$ref"];
+        assert_eq!(expected, "#/components/schemas/QosPort");
     }
 
     /// A `$ref` that points at nothing renders as an empty box in every
