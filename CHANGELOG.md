@@ -46,6 +46,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   does not get a `oneOf` of three constants or a duplicated port object.
   Reported by
   [@danste22](https://github.com/danste22).
+- **The API description marks every field an answer always sends as required**,
+  also one that can be `null`, such as the counters of a switch port. A
+  generated client took those for fields that can be missing. The answers
+  themselves are unchanged, and a request still needs no more than before.
+  Reported by [@danste22](https://github.com/danste22).
 
 ### Fixed
 
