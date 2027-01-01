@@ -532,6 +532,19 @@ mod tests {
         assert_eq!(p["extra"], "1");
     }
 
+    /// The form body the API description names for the two documents.
+    #[test]
+    fn a_form_body_carries_a_document_as_text_in_its_field() {
+        let p = merged(
+            &[],
+            "sources=%7B%22sources%22%3A%5B%5D%7D",
+            "application/x-www-form-urlencoded",
+            Some("sources"),
+        )
+        .expect("merges");
+        assert_eq!(p["sources"], r#"{"sources":[]}"#);
+    }
+
     #[test]
     fn a_json_body_stringifies_scalars_because_the_handlers_read_text() {
         let p = merged(

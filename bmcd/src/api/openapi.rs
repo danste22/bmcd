@@ -1843,8 +1843,10 @@ pub fn document() -> Value {
             operation["requestBody"] = json!({
                 "required": true,
                 "description": format!(
-                    "The document itself as JSON, as the `GET` answers it. The legacy form takes \
-                     it as text in one parameter, `{document}`."
+                    "The document itself as JSON, as the `GET` answers it. A form body \
+                     (`application/x-www-form-urlencoded`) is also accepted, with the JSON \
+                     document as text in the field `{document}`. The legacy form takes it the \
+                     same way, as one parameter."
                 ),
                 "content": { "application/json": { "schema": schema } }
             });
@@ -2919,6 +2921,15 @@ mod tests {
                 ["application/json"]["schema"]["$ref"],
             "#/components/schemas/Sources"
         );
+
+        // A form body is accepted too, but not in the shape of the schema, so
+        // the description says it and `content` does not.
+        for (path, field) in [("config", "config"), ("firmware/sources", "sources")] {
+            let body = &doc["paths"][format!("/api/bmc/{path}")]["post"]["requestBody"];
+            let text = body["description"].as_str().unwrap();
+            assert!(text.contains("application/x-www-form-urlencoded"), "{path}");
+            assert!(text.contains(&format!("field `{field}`")), "{path}");
+        }
 
         let address = &doc["paths"]["/api/bmc/network/address"]["put"]["requestBody"]["content"]
             ["application/json"]["schema"]["allOf"];
