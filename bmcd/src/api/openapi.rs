@@ -705,6 +705,8 @@ fn session_paths() -> Vec<(String, Value)> {
                     },
                     "400": plain_refusal("The body could not be read or is not the JSON of a login."),
                     "401": plain_refusal("The user name or the password is wrong."),
+                    "408": plain_refusal("The body did not arrive within 5 seconds."),
+                    "413": plain_refusal("The body is larger than 4 KiB."),
                     "429": plain_refusal("Too many attempts. `Retry-After` is in seconds."),
                     "default": plain_refusal("A refusal, as plain text.")
                 }
@@ -1842,8 +1844,10 @@ pub fn document() -> Value {
             operation["requestBody"] = json!({
                 "required": true,
                 "description": format!(
-                    "The document itself as JSON, as the `GET` answers it. The legacy form takes \
-                     it as text in one parameter, `{document}`."
+                    "The document itself as JSON, as the `GET` answers it. A form body \
+                     (`application/x-www-form-urlencoded`) is also accepted, with the JSON \
+                     document as text in the field `{document}`. The legacy form takes it the \
+                     same way, as one parameter."
                 ),
                 "content": { "application/json": { "schema": schema } }
             });
@@ -1891,8 +1895,11 @@ pub fn document() -> Value {
             }
             None if alias.ty == "uart" && alias.method == Method::Get => {
                 responses["200"] = json!({
-                    "description": "What the node wrote since the last read. The path form is \
-                                    text/plain; the legacy form wraps it as \
+                    "description": "What is in the node's console buffer: the last 16 KiB at \
+                                    most, decoded as `encoding`. Reading does not empty it, so \
+                                    a later request returns the same text again, plus anything \
+                                    new. When it is full, the oldest output is dropped. The \
+                                    path form is text/plain; the legacy form wraps it as \
                                     {\"response\":[{\"uart\":\"…\"}]}.",
                     "content": { "text/plain": { "schema": { "type": "string" } } }
                 });
@@ -2330,6 +2337,13 @@ mod tests {
 
         let authenticate = &paths["/api/bmc/authenticate"]["post"];
         assert_eq!(authenticate["security"], json!([]));
+        // The audit layer answers these two before the login is read.
+        for status in ["408", "413"] {
+            assert!(
+                authenticate["responses"][status]["content"]["text/plain"].is_object(),
+                "{status}"
+            );
+        }
         let login = &authenticate["requestBody"]["content"]["application/json"]["schema"];
         assert_eq!(login["required"], json!(["username", "password"]));
 
@@ -2908,6 +2922,15 @@ mod tests {
                 ["application/json"]["schema"]["$ref"],
             "#/components/schemas/Sources"
         );
+
+        // A form body is accepted too, but not in the shape of the schema, so
+        // the description says it and `content` does not.
+        for (path, field) in [("config", "config"), ("firmware/sources", "sources")] {
+            let body = &doc["paths"][format!("/api/bmc/{path}")]["post"]["requestBody"];
+            let text = body["description"].as_str().unwrap();
+            assert!(text.contains("application/x-www-form-urlencoded"), "{path}");
+            assert!(text.contains(&format!("field `{field}`")), "{path}");
+        }
 
         let address = &doc["paths"]["/api/bmc/network/address"]["put"]["requestBody"]["content"]
             ["application/json"]["schema"]["allOf"];

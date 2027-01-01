@@ -209,7 +209,7 @@ pub(crate) static ALIASES: &[Alias] = &[
         path: "/uart",
         ty: "uart",
         document_param: None,
-        summary: "What the node wrote since the last read",
+        summary: "The node's recent console output",
     },
     // --- act --------------------------------------------------------------
     Alias {
@@ -530,6 +530,19 @@ mod tests {
         .expect("merges");
         assert_eq!(p["name"], "my-board-a");
         assert_eq!(p["extra"], "1");
+    }
+
+    /// The form body the API description names for the two documents.
+    #[test]
+    fn a_form_body_carries_a_document_as_text_in_its_field() {
+        let p = merged(
+            &[],
+            "sources=%7B%22sources%22%3A%5B%5D%7D",
+            "application/x-www-form-urlencoded",
+            Some("sources"),
+        )
+        .expect("merges");
+        assert_eq!(p["sources"], r#"{"sources":[]}"#);
     }
 
     #[test]
