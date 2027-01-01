@@ -10,6 +10,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Path forms for uart, USB node 1, transfer, flash and a firmware image**,
+  and the API description now includes login and upload. The query forms stay.
+  `GET` and `POST /api/bmc/uart`, `GET /api/bmc/usb/node1`, `GET /api/bmc/transfer`,
+  `POST /api/bmc/flash` and `POST /api/bmc/firmware/image` reach the same
+  handlers as `?opt=&type=`. Like every other path they take a form or a JSON
+  body and refuse with `application/problem+json`. Reported by
+  [@danste22](https://github.com/danste22).
+
+### Changed
+
+- **The login answer says what it is**: `Content-Type: application/json` for
+  the token and `text/plain` for a refusal. There was no `Content-Type`, and a
+  client that checks it did not read the token. A request refused before it
+  reaches a handler (401, or 403 from another site) says `text/plain` too, and
+  so does one whose body is too large (413) or does not arrive (408). The
+  bodies are unchanged. Reported by [@danste22](https://github.com/danste22).
+
 ## [2.61.1] — 2026-12-31
 
 ### Fixed

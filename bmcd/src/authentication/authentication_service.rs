@@ -327,6 +327,7 @@ async fn authentication_request<B>(
             return Ok(ServiceResponse::new(
                 request.request().clone(),
                 HttpResponse::PayloadTooLarge()
+                    .content_type("text/plain; charset=utf-8")
                     .body("login body is larger than 4 KiB")
                     .map_into_right_body(),
             ));
@@ -335,6 +336,7 @@ async fn authentication_request<B>(
             return Ok(ServiceResponse::new(
                 request.request().clone(),
                 HttpResponse::RequestTimeout()
+                    .content_type("text/plain; charset=utf-8")
                     .body("login body was not received in time")
                     .map_into_right_body(),
             ));
@@ -431,6 +433,7 @@ fn forbidden_response<B, E: ToString>(
     Ok(ServiceResponse::new(
         request.clone(),
         HttpResponse::Forbidden()
+            .content_type("text/plain; charset=utf-8")
             .body(response_text.to_string())
             .map_into_right_body(),
     ))
@@ -446,6 +449,7 @@ fn bad_login_body<B>(
     Ok(ServiceResponse::new(
         request.clone(),
         HttpResponse::BadRequest()
+            .content_type("text/plain; charset=utf-8")
             .body(response_text)
             .map_into_right_body(),
     ))
@@ -486,6 +490,7 @@ fn unauthorized_login<B, E: ToString>(
                 header::WWW_AUTHENTICATE,
                 format!(r#"Bearer realm="{realm}""#),
             ))
+            .content_type("text/plain; charset=utf-8")
             .body(response_text.to_string())
             .map_into_right_body(),
     ))
@@ -514,6 +519,7 @@ fn too_many_requests_response<B, E: ToString>(
         request.clone(),
         HttpResponse::TooManyRequests()
             .insert_header((header::RETRY_AFTER, retry_after.to_string()))
+            .content_type("text/plain; charset=utf-8")
             .body(response_text.to_string())
             .map_into_right_body(),
     ))
@@ -529,6 +535,7 @@ fn authenticated_response<B>(
         request.clone(),
         HttpResponse::Ok()
             .insert_header(("X-Auth-Token", token))
+            .content_type("application/json")
             .body(text)
             .map_into_right_body(),
     ))
@@ -583,7 +590,11 @@ fn policy_refusal<B>(
     // Debug only: each refusal below is already an audit or a read error line,
     // and those are joined. A line per request here would let a caller without
     // a login fill the log.
-    let refuse = |response: HttpResponse| {
+    let refuse = |mut response: HttpResponse| {
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
         Some(ServiceResponse::new(http.clone(), response).map_into_right_body())
     };
 
@@ -643,6 +654,7 @@ fn unauthorized_response<B>(
             header::WWW_AUTHENTICATE,
             error.challenge_for(realm, is_browser_call(request)),
         ))
+        .content_type("text/plain; charset=utf-8")
         .body(error.to_string());
     Ok(ServiceResponse::map_into_right_body(ServiceResponse::new(
         request.clone(),
@@ -861,6 +873,27 @@ mod tests {
         assert_eq!(browser.status(), StatusCode::UNAUTHORIZED);
         assert!(challenge(&browser).starts_with("Bearer "));
         assert!(!challenge(&browser).contains("Basic"));
+    }
+
+    /// A client that reads the body only when `Content-Type` says JSON did
+    /// not get its token.
+    #[actix_web::test]
+    async fn a_login_answer_names_its_content_type() {
+        for (password, status, content_type) in [
+            (PASSWORD, StatusCode::OK, "application/json"),
+            (
+                "not the password",
+                StatusCode::UNAUTHORIZED,
+                "text/plain; charset=utf-8",
+            ),
+        ] {
+            let response = call(login(PEER, password)).await;
+            assert_eq!(response.status(), status);
+            assert_eq!(
+                response.headers().get(header::CONTENT_TYPE).unwrap(),
+                content_type
+            );
+        }
     }
 
     /// The body is still unread. A token request on the same service must
@@ -1909,6 +1942,10 @@ mod tests {
             )
             .await;
             assert_eq!(response.status(), StatusCode::FORBIDDEN, "{site}");
+            assert_eq!(
+                response.headers().get(header::CONTENT_TYPE).unwrap(),
+                "text/plain; charset=utf-8"
+            );
         }
         let same = call(
             set_request(
