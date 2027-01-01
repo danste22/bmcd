@@ -10,6 +10,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **A change made just before the daemon stops is kept.** Node power, USB mode,
+  fan steps and node information are written three seconds after the last
+  change, and a restart or reboot within that time lost them: on a v2.4, a node
+  that had just been switched on could stay off after the reboot. The daemon now
+  writes them when it is told to stop. It waits at most three seconds for that,
+  so a write that hangs does not keep it from stopping, and a daemon that starts
+  waits as long for the one before it, so a restart of `bmcd` alone keeps the
+  change too.
+
 ## [2.62.0] — 2027-01-01
 
 ### Added

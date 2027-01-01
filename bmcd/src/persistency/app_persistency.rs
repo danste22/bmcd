@@ -11,21 +11,26 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+use std::fs::TryLockError;
 use std::future;
 use std::io::Empty;
 use std::ops::Deref;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::binary_persistency::PersistencyStore;
 use crate::utils::write_durably;
 use anyhow::Context;
 use futures::future::Either;
 use tokio::fs::{File, OpenOptions};
-use tokio::time::sleep_until;
+use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::time::{sleep_until, timeout};
 use tracing::warn;
 const BIN_DATA: &str = "/var/lib/bmcd/bmcd.bin";
+/// How long a daemon that stops waits for its last write, and how long one that
+/// starts waits for the last write of the one before it.
+pub const LAST_WRITE_LIMIT: Duration = Duration::from_secs(3);
 
 #[derive(Debug)]
 enum MonitorEvent {
@@ -87,13 +92,22 @@ impl PersistencyBuilder {
 struct MonitorContext {
     pub file: Option<PathBuf>,
     pub inner: PersistencyStore,
+    /// Held from the copy of the store until that copy is in the file, so an
+    /// older copy never replaces a newer one.
+    writing: Arc<Mutex<()>>,
 }
 
 impl MonitorContext {
     pub async fn commit_to_file(&self) -> anyhow::Result<MonitorEvent> {
+        let turn = self.writing.clone().lock_owned().await;
+        self.write(turn).await?;
+        Ok(MonitorEvent::PersistencyWritten)
+    }
+
+    async fn write(&self, turn: OwnedMutexGuard<()>) -> anyhow::Result<()> {
         tracing::debug!("commiting persistency to disk");
         let Some(ref file) = self.file else {
-            return Ok(MonitorEvent::PersistencyWritten);
+            return Ok(());
         };
 
         // Encoded in memory and handed to `write_durably`: the data is synced
@@ -103,10 +117,16 @@ impl MonitorContext {
         // state, USB mode and node information.
         let bytes = self.inner.encode().await?;
         let target = file.clone();
-        let written = tokio::task::spawn_blocking(move || write_durably(&target, &bytes))
-            .await
-            .map_err(std::io::Error::other)
-            .and_then(|result| result);
+        // The turn goes with the write: a caller that gives up does not end it.
+        let written = tokio::task::spawn_blocking(move || {
+            let _lock = lock_directory(&target);
+            (write_durably(&target, &bytes), turn)
+        })
+        .await;
+        let (written, _turn) = match written {
+            Ok((result, turn)) => (result, Some(turn)),
+            Err(e) => (Err(std::io::Error::other(e)), None),
+        };
         if let Err(e) = written {
             // The store was marked clean when it was encoded.
             self.inner.mark_dirty();
@@ -118,12 +138,15 @@ impl MonitorContext {
             });
         }
 
-        Ok(MonitorEvent::PersistencyWritten)
+        Ok(())
     }
 
+    /// Writes the store if it has changed since it was last written. A write
+    /// that is under way is waited for first.
     pub async fn sync_all(&self) -> anyhow::Result<()> {
+        let turn = self.writing.clone().lock_owned().await;
         if self.inner.is_dirty() {
-            self.commit_to_file().await?;
+            self.write(turn).await?;
             if let Some(f) = &self.file {
                 let file = File::open(&f).await?;
                 file.sync_all().await?;
@@ -132,6 +155,22 @@ impl MonitorContext {
         }
         Ok(())
     }
+}
+
+/// One bmcd at a time reads or writes the store: `S94bmcd restart` starts the
+/// next one while the one before it may still be writing. The kernel ends the
+/// lock with the process. Who waits too long goes on without it.
+fn lock_directory(file: &Path) -> Option<std::fs::File> {
+    let directory = std::fs::File::open(file.parent()?).ok()?;
+    let asked = Instant::now();
+    while let Err(TryLockError::WouldBlock) = directory.try_lock() {
+        if asked.elapsed() >= LAST_WRITE_LIMIT {
+            warn!("another bmcd still uses the store; not waiting any longer");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Some(directory)
 }
 
 /// This struct represents a concrete key/value store used by the bmcd. It sets
@@ -164,6 +203,8 @@ impl ApplicationPersistency {
             .map(|m| m.permissions().readonly())
             .unwrap_or_default();
 
+        let own = path.clone();
+        let _lock = tokio::task::spawn_blocking(move || lock_directory(&own)).await?;
         let empty = Empty::default();
         let serialized_file = OpenOptions::new()
             .read(true)
@@ -187,6 +228,7 @@ impl ApplicationPersistency {
         let context = Arc::new(MonitorContext {
             file: can_write.then_some(path),
             inner,
+            writing: Arc::default(),
         });
 
         if can_write {
@@ -252,6 +294,16 @@ impl ApplicationPersistency {
 
             write_filesystem = new_future;
         }
+    }
+}
+
+impl ApplicationPersistency {
+    /// Writes what has changed now, for a daemon that is about to stop. An error
+    /// after [`LAST_WRITE_LIMIT`]: the write may still be under way then.
+    pub async fn write_before_stop(&self) -> anyhow::Result<()> {
+        timeout(LAST_WRITE_LIMIT, self.context.sync_all())
+            .await
+            .with_context(|| format!("not written within {LAST_WRITE_LIMIT:?}"))?
     }
 }
 
@@ -410,6 +462,64 @@ mod tests {
         assert!(persistency.context.commit_to_file().await.is_err());
         assert!(persistency.is_dirty());
         assert_eq!(std::fs::read(&bin_file).unwrap(), before);
+    }
+
+    async fn store_at(file: &Path) -> ApplicationPersistency {
+        let keys = [("test", bincode::serialize(&0u128).unwrap())];
+        // An hour: nothing is written but what a test asks for.
+        ApplicationPersistency::new(keys, file, Some(Duration::from_secs(3600)))
+            .await
+            .unwrap()
+    }
+
+    /// The last write waits for the one under way, and gives up on one that
+    /// hangs. Giving up is not the end of that write, so the next one says so
+    /// too instead of calling the store written.
+    #[tokio::test(start_paused = true)]
+    async fn the_last_write_does_not_wait_for_ever() {
+        let dir = TempDir::with_prefix("persistency_hangs").unwrap();
+        let store = store_at(&dir.path().join("bmcd.bin")).await;
+        store.try_set("test", &1u128).await.unwrap();
+
+        let under_way = store.context.writing.clone().lock_owned().await;
+        for _ in 0..2 {
+            let asked = tokio::time::Instant::now();
+            assert!(store.write_before_stop().await.is_err());
+            assert!(asked.elapsed() < LAST_WRITE_LIMIT + Duration::from_secs(1));
+        }
+        drop(under_way);
+        store.write_before_stop().await.unwrap();
+        assert!(!store.is_dirty());
+    }
+
+    /// `S94bmcd restart` starts a daemon a second after it told the old one to
+    /// stop. That one may still be writing, and its write must not be missed.
+    #[tokio::test]
+    async fn a_daemon_that_starts_waits_for_the_last_write_of_the_old_one() {
+        let dir = TempDir::with_prefix("persistency_restart").unwrap();
+        let file = dir.path().join("bmcd.bin");
+        let old = store_at(&file).await;
+        old.try_set("test", &1u128).await.unwrap();
+
+        let writing = lock_directory(&file).unwrap();
+        let (new, ()) = tokio::join!(store_at(&file), async {
+            sleep(Duration::from_millis(300)).await;
+            let bytes = old.context.inner.encode().await.unwrap();
+            write_durably(&file, &bytes).unwrap();
+            drop(writing);
+        });
+        assert_eq!(new.try_get::<u128>("test").await.unwrap(), 1);
+    }
+
+    /// An old daemon that hangs does not keep the next one from starting.
+    #[tokio::test]
+    async fn a_daemon_that_starts_does_not_wait_for_ever() {
+        let dir = TempDir::with_prefix("persistency_stuck").unwrap();
+        let file = dir.path().join("bmcd.bin");
+        let _writing = lock_directory(&file).unwrap();
+        let asked = Instant::now();
+        store_at(&file).await;
+        assert!(asked.elapsed() >= LAST_WRITE_LIMIT);
     }
 
     #[tokio::test]
