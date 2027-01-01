@@ -561,6 +561,16 @@ impl BmcApplication {
         self.activate_slot_locked(node_values, 0b1111).await
     }
 
+    /// Writes what has changed in the store now, and not a few seconds after
+    /// the change: the daemon is about to stop. False when it was not saved.
+    pub async fn save_store(&self) -> bool {
+        let saved = self.app_db.write_before_stop().await;
+        if let Err(e) = &saved {
+            tracing::error!("the store was not saved: {e:#}");
+        }
+        saved.is_ok()
+    }
+
     async fn initialize(&self) -> anyhow::Result<()> {
         self.initialize_usb_mode().await?;
         self.initialize_power().await?;
@@ -1628,6 +1638,28 @@ mod power_tests {
 
     async fn reported(bmc: &BmcApplication, node: NodeId) -> bool {
         bmc.get_node_power(node).await.unwrap()
+    }
+
+    /// The store writes itself seconds after a change. A daemon that stops
+    /// before that must not forget which nodes were on.
+    #[tokio::test]
+    async fn a_daemon_that_stops_saves_what_has_just_changed() {
+        let dir = TempDir::with_prefix("bmcd-power").unwrap();
+        let store = || async {
+            persistency_builder()
+                .write_timeout(Some(Duration::from_secs(3600)))
+                .build_at(dir.path().join("bmcd.bin"))
+                .await
+                .unwrap()
+        };
+        let mut bmc = BmcApplication::for_test(dir.path(), SETTLE).await;
+        bmc.app_db = store().await;
+        bmc.activate_slot(0b0101, 0b1111).await.unwrap();
+        let saved = || async { store().await.try_get::<u8>(ACTIVATED_NODES_KEY).await };
+        assert_eq!(saved().await.unwrap(), 0, "the time has not come");
+
+        assert!(bmc.save_store().await);
+        assert_eq!(saved().await.unwrap(), 0b0101);
     }
 
     #[tokio::test]

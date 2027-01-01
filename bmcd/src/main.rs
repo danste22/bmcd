@@ -70,6 +70,7 @@ use std::{
     },
     time::Duration,
 };
+use tokio::signal::unix::{signal, SignalKind};
 use tracing::Metadata;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter, Layer};
 
@@ -270,6 +271,7 @@ async fn main() -> anyhow::Result<()> {
         identity_header: config.tls.identity_header.clone(),
     });
     let metrics_bmc = bmc.clone();
+    let store_bmc = bmc.clone();
     let metrics_certificate = certificate.clone();
     let metrics_acme = acme.clone();
     let port_80_acme = acme.clone();
@@ -416,10 +418,25 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    // At the signal already: a restart reads the store a second later, and an
+    // open connection may keep this process for longer than that.
+    let mut terminated = signal(SignalKind::terminate())?;
+    let stopping = store_bmc.clone();
+    tokio::spawn(async move {
+        terminated.recv().await;
+        stopping.save_store().await;
+    });
+
     // run server(s)
     join_all(futures).await;
+    // What the last requests changed after the signal.
+    let saved = store_bmc.save_store().await;
     tracing::info!("exiting {}", env!("CARGO_PKG_NAME"));
     otlp.shutdown().await;
+    if !saved {
+        // Returning would wait for a write that hangs, however long it does.
+        std::process::exit(1);
+    }
     Ok(())
 }
 
