@@ -28,6 +28,7 @@
 
 use crate::api::paths::{Alias, Method, ALIASES};
 use actix_web::{web, HttpResponse};
+use schemars::{generate::SchemaSettings, JsonSchema};
 use serde_json::{json, Value};
 
 /// Parameters this release knows for an operation, by legacy `type` and
@@ -272,189 +273,185 @@ fn component_ref(name: &str) -> Value {
     json!({ "$ref": format!("#/components/schemas/{}", name) })
 }
 
+/// The schema of a type a request carries: a field that may be left out is not
+/// `required`. An answer of the same type uses it too, so there a field the
+/// daemon always sends can look optional.
+fn request_schema<T: JsonSchema>() -> Value {
+    schema_of::<T>(SchemaSettings::draft2020_12().for_deserialize())
+}
+
+/// The schema of a type only answers carry: a field the daemon always sends is
+/// `required`, also when it can be `null`. Only `skip_serializing_if` leaves a
+/// field out.
+fn answer_schema<T: JsonSchema>() -> Value {
+    schema_of::<T>(SchemaSettings::draft2020_12().for_serialize())
+}
+
+fn schema_of<T: JsonSchema>(settings: SchemaSettings) -> Value {
+    settings.into_generator().into_root_schema_for::<T>().into()
+}
+
+/// The named types a request body refers to. Most are also sent as an answer.
+fn request_types() -> Vec<(&'static str, Value)> {
+    vec![
+        (
+            "SwitchDocument",
+            request_schema::<crate::app::switch_document::SwitchDocument>(),
+        ),
+        (
+            "SwitchPreset",
+            request_schema::<crate::app::switch_document::Preset>(),
+        ),
+        (
+            "AddressDocument",
+            request_schema::<crate::app::address_document::AddressDocument>(),
+        ),
+        (
+            "ConfigExport",
+            request_schema::<crate::app::config_export::ConfigExport>(),
+        ),
+        (
+            "Sources",
+            request_schema::<crate::app::firmware_sources::Sources>(),
+        ),
+        (
+            "QosPort",
+            request_schema::<crate::app::switch_qos::QosPort>(),
+        ),
+    ]
+}
+
 /// Every named type the schemas above refer to, ready for `components`.
 ///
-/// `schema_for!` emits the root type plus a `$defs` of everything it nests,
+/// `schemars` emits the root type plus a `$defs` of everything it nests,
 /// and refs of the form `#/$defs/Name`. OpenAPI keeps its schemas at
 /// `#/components/schemas/`, so both the definitions and every `$ref` are
 /// moved across.
 fn components() -> serde_json::Map<String, Value> {
-    let roots = [
+    let answers = [
         (
             "Thermal",
-            serde_json::to_value(schemars::schema_for!(crate::app::thermal_info::Thermal)),
+            answer_schema::<crate::app::thermal_info::Thermal>(),
         ),
-        (
-            "Health",
-            serde_json::to_value(schemars::schema_for!(crate::app::health_info::Health)),
-        ),
+        ("Health", answer_schema::<crate::app::health_info::Health>()),
         (
             "CoolingDevice",
-            serde_json::to_value(schemars::schema_for!(
-                crate::app::cooling_device::CoolingDevice
-            )),
+            answer_schema::<crate::app::cooling_device::CoolingDevice>(),
         ),
         (
             "SwitchPort",
-            serde_json::to_value(schemars::schema_for!(crate::app::switch_info::SwitchPort)),
-        ),
-        (
-            "SwitchDocument",
-            serde_json::to_value(schemars::schema_for!(
-                crate::app::switch_document::SwitchDocument
-            )),
-        ),
-        (
-            "SwitchPreset",
-            serde_json::to_value(schemars::schema_for!(crate::app::switch_document::Preset)),
+            answer_schema::<crate::app::switch_info::SwitchPort>(),
         ),
         (
             "FirmwareSlots",
-            serde_json::to_value(schemars::schema_for!(
-                crate::app::firmware_info::FirmwareSlots
-            )),
-        ),
-        (
-            "Sources",
-            serde_json::to_value(schemars::schema_for!(crate::app::firmware_sources::Sources)),
+            answer_schema::<crate::app::firmware_info::FirmwareSlots>(),
         ),
         (
             "SourceKind",
-            serde_json::to_value(schemars::schema_for!(
-                crate::app::firmware_sources::SourceKind
-            )),
+            answer_schema::<crate::app::firmware_sources::SourceKind>(),
         ),
         (
             "UpdateCheck",
-            serde_json::to_value(schemars::schema_for!(crate::app::update_check::UpdateCheck)),
+            answer_schema::<crate::app::update_check::UpdateCheck>(),
         ),
         (
             "Catalog",
-            serde_json::to_value(schemars::schema_for!(crate::app::firmware_catalog::Catalog)),
+            answer_schema::<crate::app::firmware_catalog::Catalog>(),
         ),
         (
             "SdCardEntry",
-            serde_json::to_value(schemars::schema_for!(crate::app::sdcard_files::Entry)),
-        ),
-        (
-            "ConfigExport",
-            serde_json::to_value(schemars::schema_for!(
-                crate::app::config_export::ConfigExport
-            )),
+            answer_schema::<crate::app::sdcard_files::Entry>(),
         ),
         (
             "SyslogSettings",
-            serde_json::to_value(schemars::schema_for!(crate::app::syslog::Settings)),
+            answer_schema::<crate::app::syslog::Settings>(),
         ),
         (
             "NodeInfo",
-            serde_json::to_value(schemars::schema_for!(crate::app::bmc_application::NodeInfo)),
+            answer_schema::<crate::app::bmc_application::NodeInfo>(),
         ),
-        (
-            "About",
-            serde_json::to_value(schemars::schema_for!(crate::api::responses::About)),
-        ),
+        ("About", answer_schema::<crate::api::responses::About>()),
         (
             "BoardInfo",
-            serde_json::to_value(schemars::schema_for!(crate::api::responses::BoardInfo)),
+            answer_schema::<crate::api::responses::BoardInfo>(),
         ),
         (
             "Hostname",
-            serde_json::to_value(schemars::schema_for!(crate::api::responses::Hostname)),
+            answer_schema::<crate::api::responses::Hostname>(),
         ),
-        (
-            "Ntp",
-            serde_json::to_value(schemars::schema_for!(crate::api::responses::Ntp)),
-        ),
+        ("Ntp", answer_schema::<crate::api::responses::Ntp>()),
         (
             "NodePower",
-            serde_json::to_value(schemars::schema_for!(crate::api::responses::NodePower)),
+            answer_schema::<crate::api::responses::NodePower>(),
         ),
         (
             "UsbState",
-            serde_json::to_value(schemars::schema_for!(crate::api::responses::UsbState)),
+            answer_schema::<crate::api::responses::UsbState>(),
         ),
-        (
-            "SdCard",
-            serde_json::to_value(schemars::schema_for!(crate::api::responses::SdCard)),
-        ),
+        ("SdCard", answer_schema::<crate::api::responses::SdCard>()),
         (
             "FirmwareStaged",
-            serde_json::to_value(schemars::schema_for!(crate::api::responses::FirmwareStaged)),
+            answer_schema::<crate::api::responses::FirmwareStaged>(),
         ),
         (
             "ReloadRequired",
-            serde_json::to_value(schemars::schema_for!(crate::api::responses::ReloadRequired)),
+            answer_schema::<crate::api::responses::ReloadRequired>(),
         ),
-        (
-            "SwitchMacs",
-            serde_json::to_value(schemars::schema_for!(crate::api::network::Macs)),
-        ),
+        ("SwitchMacs", answer_schema::<crate::api::network::Macs>()),
         (
             "SwitchMetrics",
-            serde_json::to_value(schemars::schema_for!(crate::api::network::Metrics)),
+            answer_schema::<crate::api::network::Metrics>(),
         ),
         (
             "SwitchView",
-            serde_json::to_value(schemars::schema_for!(
-                crate::app::switch_service::SwitchView
-            )),
+            answer_schema::<crate::app::switch_service::SwitchView>(),
         ),
         (
             "AddressView",
-            serde_json::to_value(schemars::schema_for!(
-                crate::app::address_service::AddressView
-            )),
-        ),
-        (
-            "AddressDocument",
-            serde_json::to_value(schemars::schema_for!(
-                crate::app::address_document::AddressDocument
-            )),
+            answer_schema::<crate::app::address_service::AddressView>(),
         ),
         (
             "QosState",
-            serde_json::to_value(schemars::schema_for!(crate::app::switch_qos::QosState)),
+            answer_schema::<crate::app::switch_qos::QosState>(),
         ),
         (
             "SwitchLimits",
-            serde_json::to_value(schemars::schema_for!(crate::api::network::Limits)),
+            answer_schema::<crate::api::network::Limits>(),
         ),
         (
             "AddressLimits",
-            serde_json::to_value(schemars::schema_for!(crate::api::address::Limits)),
+            answer_schema::<crate::api::address::Limits>(),
         ),
         (
             "SwitchPresets",
-            serde_json::to_value(schemars::schema_for!(crate::api::network::PresetsView)),
+            answer_schema::<crate::api::network::PresetsView>(),
         ),
         (
             "SwitchVerdict",
-            serde_json::to_value(schemars::schema_for!(crate::api::network::Verdict)),
+            answer_schema::<crate::api::network::Verdict>(),
         ),
         (
             "AddressVerdict",
-            serde_json::to_value(schemars::schema_for!(crate::api::address::Verdict)),
+            answer_schema::<crate::api::address::Verdict>(),
         ),
         (
             "ImportReport",
-            serde_json::to_value(schemars::schema_for!(
-                crate::app::config_export::ImportReport
-            )),
+            answer_schema::<crate::app::config_export::ImportReport>(),
         ),
         (
             "SwitchPending",
-            serde_json::to_value(schemars::schema_for!(crate::app::switch_change::Pending)),
+            answer_schema::<crate::app::switch_change::Pending>(),
         ),
         (
             "AddressPending",
-            serde_json::to_value(schemars::schema_for!(crate::app::address_change::Pending)),
+            answer_schema::<crate::app::address_change::Pending>(),
         ),
     ];
 
     let mut out = serde_json::Map::new();
-    for (name, schema) in roots {
-        let mut schema = schema.expect("a generated schema is valid JSON");
+    // The request types first: a nested type keeps the first schema it gets, and
+    // an answer nests some of them.
+    for (name, mut schema) in request_types().into_iter().chain(answers) {
         // The nested types come along as $defs; they become components too.
         if let Some(Value::Object(defs)) = schema.as_object_mut().and_then(|o| o.remove("$defs")) {
             for (def_name, def) in defs {
@@ -3036,6 +3033,82 @@ mod tests {
                 "$ref names a component that does not exist: {reference}"
             );
         }
+    }
+
+    /// The components of [`request_types`], with the types they nest.
+    fn request_type_names() -> std::collections::BTreeSet<String> {
+        let mut names = std::collections::BTreeSet::new();
+        for (name, schema) in request_types() {
+            names.insert(name.to_string());
+            if let Some(defs) = schema["$defs"].as_object() {
+                names.extend(defs.keys().cloned());
+            }
+        }
+        names
+    }
+
+    /// An answer schema in a request would demand fields a client may leave
+    /// out, such as `dns` of a static address.
+    #[test]
+    fn a_request_refers_only_to_request_types() {
+        let known = request_type_names();
+
+        let doc = document();
+        let mut refs = Vec::new();
+        for methods in doc["paths"].as_object().unwrap().values() {
+            for operation in methods.as_object().unwrap().values() {
+                collect_refs(&operation["requestBody"], &mut refs);
+            }
+        }
+        assert!(!refs.is_empty(), "no request body carries a $ref");
+        for reference in refs {
+            let name = reference.strip_prefix("#/components/schemas/").unwrap();
+            assert!(known.contains(name), "{name} is not in request_types()");
+        }
+
+        // `AddressView` nests the same type, and must not decide its schema.
+        assert_valid(
+            "AddressDocument",
+            &json!({"mode": "static", "address": "192.0.2.10", "prefix": 24}),
+        );
+    }
+
+    /// A field that is always sent is `required`, also when it can be `null`:
+    /// a generated client otherwise takes it for one that can be missing.
+    #[test]
+    fn an_answer_requires_every_field_it_always_sends() {
+        let requests = request_type_names();
+
+        let mut optional = Vec::new();
+        for (name, schema) in components() {
+            let Some(properties) = schema["properties"].as_object() else {
+                continue;
+            };
+            if requests.contains(&name) {
+                continue;
+            }
+            let required = schema["required"].as_array().cloned().unwrap_or_default();
+            for field in properties.keys() {
+                if !required.contains(&json!(field)) {
+                    optional.push(format!("{name}.{field}"));
+                }
+            }
+        }
+        optional.sort();
+        // Each of these has `skip_serializing_if`.
+        assert_eq!(
+            optional,
+            [
+                "Candidate.file",
+                "Candidate.prerelease",
+                "Candidate.size_bytes",
+                "Catalog.refreshing",
+                "FirmwareSlots.promotion_history",
+                "SdCardEntry.reason",
+                "SourceCatalog.error",
+                "StorageInfo.mounted",
+            ]
+        );
     }
 
     /// The request bodies the switch endpoints document are the ones the
