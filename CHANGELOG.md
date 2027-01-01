@@ -25,7 +25,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **The login answer says what it is**: `Content-Type: application/json` for
   the token and `text/plain` for a refusal. There was no `Content-Type`, and a
   client that checks it did not read the token. A request refused before it
-  reaches a handler (401, or 403 from another site) says `text/plain` too. The
+  reaches a handler (401, or 403 from another site) says `text/plain` too, and
+  so does one whose body is too large (413) or does not arrive (408). The
   bodies are unchanged. Reported by [@danste22](https://github.com/danste22).
 - **The API description says what every operation answers.** The network,
   address, QoS, MAC table, port counter, configuration, firmware and client CA
@@ -47,6 +48,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   body with the sources list was refused with 400; only the list wrapped as
   text in a `sources` field worked, and it still does. Reported by
   [@danste22](https://github.com/danste22).
+
+## [2.61.1] — 2026-12-31
+
+### Fixed
+
 - **`node` values that used to wrap to another slot are refused**, and so are
   USB `mode` 3 and 7, which used to panic. `node` is 0 to 3. `256` is not node
   1. USB `mode` is 0, 1 or 2 (USB-A) or 4, 5 or 6 (BMC). Reported by

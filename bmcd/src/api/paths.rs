@@ -209,7 +209,7 @@ pub(crate) static ALIASES: &[Alias] = &[
         path: "/uart",
         ty: "uart",
         document_param: None,
-        summary: "What the node wrote since the last read",
+        summary: "The node's recent console output",
     },
     // --- act --------------------------------------------------------------
     Alias {
