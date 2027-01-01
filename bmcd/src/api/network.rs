@@ -31,7 +31,7 @@
 mod diagnostics;
 
 pub(crate) use crate::app::switch_document::SwitchProposal as Proposal;
-pub(crate) use diagnostics::start_sampler;
+pub(crate) use diagnostics::{start_sampler, Macs, Metrics};
 
 use crate::api::address::from_the_board_itself;
 use crate::api::into_legacy_response::LegacyResponse;
@@ -44,6 +44,7 @@ use crate::app::switch_document::{
 use crate::app::switch_qos;
 use crate::app::switch_service::{SwitchError, SwitchService};
 use actix_web::{web, HttpMessage, HttpRequest, HttpResponse};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -64,8 +65,9 @@ pub fn config(cfg: &mut web::ServiceConfig) {
 }
 
 /// A preset, expanded, with whatever the board would say about it.
-#[derive(Debug, Serialize)]
-struct PresetView {
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(rename = "SwitchPresetView")]
+pub(crate) struct PresetView {
     /// `flat`, `flat-lag`, `split`, `trunk`, `trunk-lag`. A label for the
     /// list, not a value to send back: `preset` is that.
     name: &'static str,
@@ -79,8 +81,9 @@ struct PresetView {
     warnings: Vec<Warning>,
 }
 
-#[derive(Debug, Serialize)]
-struct Verdict {
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(rename = "SwitchVerdict")]
+pub(crate) struct Verdict {
     /// The document as the board reads it, whether it came as a preset or
     /// whole. Returned so a client can show what it is actually asking for.
     document: SwitchDocument,
@@ -91,8 +94,9 @@ struct Verdict {
 
 /// The VLAN identifiers a preset needs from the operator, and the range they
 /// must fall in. Sent so an interface does not hard-code 1 and 4094.
-#[derive(Debug, Serialize)]
-struct Limits {
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(rename = "SwitchLimits")]
+pub(crate) struct Limits {
     vid_min: u16,
     vid_max: u16,
     /// The confirm window: what you get if you say nothing, and the range you
@@ -106,8 +110,9 @@ struct Limits {
     split_internal_vids: [u16; 2],
 }
 
-#[derive(Debug, Serialize)]
-struct PresetsView {
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(rename = "SwitchPresets")]
+pub(crate) struct PresetsView {
     limits: Limits,
     presets: Vec<PresetView>,
 }

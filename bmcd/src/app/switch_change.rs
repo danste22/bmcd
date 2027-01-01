@@ -79,6 +79,7 @@ pub const START_CEILING: Duration = Duration::from_secs(60);
 /// Why a pending change went back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[schemars(rename = "SwitchRevertReason")]
 pub enum RevertReason {
     /// The window passed with no confirmation. The ordinary case, and the one
     /// the whole design is for.
@@ -88,6 +89,7 @@ pub enum RevertReason {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[schemars(rename = "SwitchRevertRecord")]
 pub struct RevertRecord {
     pub at: SystemTime,
     pub reason: RevertReason,
@@ -99,6 +101,7 @@ pub struct RevertRecord {
 
 /// A change that has been applied and is waiting to be proved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[schemars(rename = "SwitchPending")]
 pub struct Pending {
     /// Returned by apply and required by confirm. It is not a credential --
     /// the request is authenticated anyway -- it is there so a confirm cannot
@@ -108,6 +111,7 @@ pub struct Pending {
     /// What to put back. Held rather than recomputed, because the thing that
     /// would recompute it is the switch we have just changed.
     #[serde(skip)]
+    #[schemars(skip)]
     pub snapshot: SwitchDocument,
     pub applied_at: SystemTime,
     pub window_s: u64,

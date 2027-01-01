@@ -1005,10 +1005,12 @@ async fn install_firmware(query: Query) -> LegacyResponse {
             ) {
                 // The updater logs to stderr; its last line is the reason it
                 // stopped, and is far more useful than an exit code.
-                selfupdate::Classified::Succeeded => LegacyResponse::ok(json!({
-                    "staged": version,
-                    "source": source_id,
-                })),
+                selfupdate::Classified::Succeeded => {
+                    LegacyResponse::ok(json!(crate::api::responses::FirmwareStaged {
+                        staged: version.clone(),
+                        source: source_id.clone(),
+                    }))
+                }
                 selfupdate::Classified::Failed(detail) => {
                     LegacyResponse::Error(StatusCode::BAD_REQUEST, detail.into())
                 }

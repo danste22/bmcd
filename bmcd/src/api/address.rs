@@ -25,6 +25,7 @@ use crate::app::address_document::{AddressDocument, Refusal, Warning, MAX_PREFIX
 use crate::app::address_service::{AddressError, AddressService};
 use actix_web::http::StatusCode;
 use actix_web::{web, HttpMessage, HttpRequest, HttpResponse};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -56,16 +57,18 @@ struct ConfirmRequest {
     token: String,
 }
 
-#[derive(Debug, Serialize)]
-struct Verdict {
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(rename = "AddressVerdict")]
+pub(crate) struct Verdict {
     document: AddressDocument,
     refusal: Option<Refusal>,
     warnings: Vec<Warning>,
 }
 
 /// What a client may ask for, so it never hard-codes a bound.
-#[derive(Debug, Serialize)]
-struct Limits {
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(rename = "AddressLimits")]
+pub(crate) struct Limits {
     prefix_min: u8,
     prefix_max: u8,
     window_default_s: u64,

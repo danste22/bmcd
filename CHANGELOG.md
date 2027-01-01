@@ -28,6 +28,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   reaches a handler (401, or 403 from another site) says `text/plain` too, and
   so does one whose body is too large (413) or does not arrive (408). The
   bodies are unchanged. Reported by [@danste22](https://github.com/danste22).
+- **The API description says what every operation answers.** The network,
+  address, QoS, MAC table, port counter, configuration, firmware and client CA
+  answers have a schema, and an operation that sends no data says so.
+  `GET /access` names the scheme of a session `bearer`, as the daemon does. The
+  answers themselves are unchanged. Reported by
+  [@danste22](https://github.com/danste22).
 
 ## [2.61.1] — 2026-12-31
 

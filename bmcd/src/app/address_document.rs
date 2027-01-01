@@ -92,6 +92,7 @@ pub use crate::app::refusal::Refusal;
 
 /// Something the board would apply but the person should know about.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[schemars(rename = "AddressWarning")]
 pub struct Warning {
     pub reason: String,
 }

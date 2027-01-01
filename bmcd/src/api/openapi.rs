@@ -156,6 +156,7 @@ fn response_schemas() -> Vec<(&'static str, Value)> {
                 "required": ["ports"]
             }),
         ),
+        ("/usb/node1", json!({ "type": "boolean" })),
         ("/firmware/slots", component_ref("FirmwareSlots")),
         ("/firmware/sources", component_ref("Sources")),
         ("/firmware/check", component_ref("UpdateCheck")),
@@ -199,18 +200,17 @@ fn one_of_array(name: &str) -> Value {
     })
 }
 
-/// The operations whose answer this document does not describe.
-///
-/// Each of these handlers builds its response with `json!` from more than one
-/// source, so there is no type to derive a schema from. Listed rather than
-/// left implicit: a test requires every GET alias to be either described or
-/// named here, which is what stops the list quietly growing.
-///
-/// `/uart` GET is text/plain from the serial buffer, not a serde type.
-/// `/usb/node1` GET is `LegacyResponse::ok(route)` with no derived schema.
-/// Adding a path here is a deliberate act with a reason attached; leaving
-/// one out fails the build.
-const UNTYPED: &[&str] = &["/uart", "/usb/node1"];
+/// What a `POST` of the alias table answers with. `None` is an operation that
+/// sends no data: a 204.
+fn post_answer(alias: &Alias) -> Option<Value> {
+    match alias.ty {
+        "config" => Some(component_ref("ImportReport")),
+        "firmware_sources" => Some(component_ref("Sources")),
+        "firmware_install" => Some(component_ref("FirmwareStaged")),
+        "firmware_unstage" => Some(component_ref("FirmwareSlots")),
+        _ => None,
+    }
+}
 
 /// What `PUT` and `validate` on the switch take: a preset or a whole document,
 /// and for `PUT` the two options beside it.
@@ -357,6 +357,72 @@ fn components() -> serde_json::Map<String, Value> {
         (
             "SdCard",
             serde_json::to_value(schemars::schema_for!(crate::api::responses::SdCard)),
+        ),
+        (
+            "FirmwareStaged",
+            serde_json::to_value(schemars::schema_for!(crate::api::responses::FirmwareStaged)),
+        ),
+        (
+            "ReloadRequired",
+            serde_json::to_value(schemars::schema_for!(crate::api::responses::ReloadRequired)),
+        ),
+        (
+            "SwitchMacs",
+            serde_json::to_value(schemars::schema_for!(crate::api::network::Macs)),
+        ),
+        (
+            "SwitchMetrics",
+            serde_json::to_value(schemars::schema_for!(crate::api::network::Metrics)),
+        ),
+        (
+            "SwitchView",
+            serde_json::to_value(schemars::schema_for!(
+                crate::app::switch_service::SwitchView
+            )),
+        ),
+        (
+            "AddressView",
+            serde_json::to_value(schemars::schema_for!(
+                crate::app::address_service::AddressView
+            )),
+        ),
+        (
+            "QosState",
+            serde_json::to_value(schemars::schema_for!(crate::app::switch_qos::QosState)),
+        ),
+        (
+            "SwitchLimits",
+            serde_json::to_value(schemars::schema_for!(crate::api::network::Limits)),
+        ),
+        (
+            "AddressLimits",
+            serde_json::to_value(schemars::schema_for!(crate::api::address::Limits)),
+        ),
+        (
+            "SwitchPresets",
+            serde_json::to_value(schemars::schema_for!(crate::api::network::PresetsView)),
+        ),
+        (
+            "SwitchVerdict",
+            serde_json::to_value(schemars::schema_for!(crate::api::network::Verdict)),
+        ),
+        (
+            "AddressVerdict",
+            serde_json::to_value(schemars::schema_for!(crate::api::address::Verdict)),
+        ),
+        (
+            "ImportReport",
+            serde_json::to_value(schemars::schema_for!(
+                crate::app::config_export::ImportReport
+            )),
+        ),
+        (
+            "SwitchPending",
+            serde_json::to_value(schemars::schema_for!(crate::app::switch_change::Pending)),
+        ),
+        (
+            "AddressPending",
+            serde_json::to_value(schemars::schema_for!(crate::app::address_change::Pending)),
         ),
     ];
 
@@ -521,7 +587,7 @@ fn flash_path() -> Value {
         ],
         "responses": {
             "200": { "description": "`{\"handle\": N}`",
-                     "content": { "application/json": { "schema": {} } } },
+                     "content": { "text/plain": { "schema": { "type": "string" } } } },
             "400": { "description": "A parameter is missing, invalid or conflicting.",
                      "content": legacy_refusal()["content"].clone() },
             "411": { "description": "An upload without `length`.",
@@ -555,7 +621,7 @@ fn session_paths() -> Vec<(String, Value)> {
             aborts the response, so the download fails rather than ending short.",
         "content": { "application/gzip": { "schema": { "type": "string", "format": "binary" } } }
     });
-    let cancel_ok = json!({ "description": "Every transfer in progress is cancelled." });
+    let cancel_ok = json!({ "description": "Every transfer in progress is cancelled. No body." });
     let handle = json!([{ "name": "handle", "in": "path", "required": true,
                           "schema": { "type": "integer", "minimum": 0 } }]);
     let transfer_answers = json!({
@@ -901,7 +967,8 @@ fn access_paths() -> Vec<(String, Value)> {
                                     therefore what a reboot comes back to, any change still \
                                     waiting to be confirmed, and the last revert with its reason.",
                     "responses": {
-                        "200": { "description": "The switch, as the daemon sees it." },
+                        "200": { "description": "The switch, as the daemon sees it.",
+                                 "content": { "application/json": { "schema": component_ref("SwitchView") } } },
                         "default": legacy
                     }
                 },
@@ -937,7 +1004,8 @@ fn access_paths() -> Vec<(String, Value)> {
                                     Every other change leaves a hand-written file alone.",
                     "requestBody": { "required": true, "content": { "application/json": { "schema": switch_proposal_schema(true) }}},
                     "responses": {
-                        "202": { "description": "Applied, and waiting: token, applied_at, window_s." },
+                        "202": { "description": "Applied, and waiting: token, applied_at, window_s.",
+                                 "content": { "application/json": { "schema": component_ref("SwitchPending") } } },
                         "400": { "description": "Invalid switch settings. If ge0 and ge1 differ, LACP requires a link_speeds map with matching uplink settings or both uplinks set to auto by omitting them from that map.",
                                  "content": { "application/json": { "schema": legacy_error.clone() } } },
                         "409": { "description": "No br0; or bonding was requested while \
@@ -974,7 +1042,8 @@ fn access_paths() -> Vec<(String, Value)> {
                         "properties": { "token": { "type": "string" } }
                     })}}},
                     "responses": {
-                        "200": { "description": "Kept, and persisted." },
+                        "200": { "description": "Kept, and persisted.",
+                                 "content": { "application/json": { "schema": component_ref("SwitchView") } } },
                         "403": { "description": "It came from the board itself and proves nothing.",
                                  "content": { "application/json": { "schema": legacy_error.clone() } } },
                         "default": legacy
@@ -990,7 +1059,8 @@ fn access_paths() -> Vec<(String, Value)> {
                     "operationId": "revertSwitch",
                     "description": "Rather than waiting out its window.",
                     "responses": {
-                        "200": { "description": "Reverted." },
+                        "200": { "description": "Reverted.",
+                                 "content": { "application/json": { "schema": component_ref("SwitchView") } } },
                         "default": legacy
                     }
                 }
@@ -1012,7 +1082,8 @@ fn access_paths() -> Vec<(String, Value)> {
                                     the real ones are the operator's, because the router has to \
                                     match them. Lag presets put uplink VLANs on `bond0`.",
                     "responses": {
-                        "200": { "description": "Every preset, with the board's own warnings." },
+                        "200": { "description": "Every preset, with the board's own warnings.",
+                                 "content": { "application/json": { "schema": component_ref("SwitchPresets") } } },
                         "default": legacy
                     }
                 }
@@ -1032,7 +1103,8 @@ fn access_paths() -> Vec<(String, Value)> {
                                     make a bad request.",
                     "requestBody": { "required": true, "content": { "application/json": { "schema": switch_proposal_schema(false) }}},
                     "responses": {
-                        "200": { "description": "The verdict: document, refusal, warnings." },
+                        "200": { "description": "The verdict: document, refusal, warnings.",
+                                 "content": { "application/json": { "schema": component_ref("SwitchVerdict") } } },
                         "409": { "description": "The board has no br0, the bridge over the switch ports, so there is nothing to validate against.",
                                  "content": { "application/json": { "schema": legacy_error.clone() } } },
                         "default": legacy
@@ -1046,7 +1118,8 @@ fn access_paths() -> Vec<(String, Value)> {
                 "summary": "Switch port counters, rate history, and bond state",
                 "operationId": "getSwitchMetrics",
                 "responses": {
-                    "200": { "description": "Counters and per-port RX/TX history in Mbit/s, keyed by port. A [null, null] pair marks an unavailable interval, including a link change or counter reset. Earlier rates remain in the one-minute window." },
+                    "200": { "description": "Counters and per-port RX/TX history in Mbit/s, keyed by port. A [null, null] pair marks an unavailable interval, including a link change or counter reset. Earlier rates remain in the one-minute window.",
+                             "content": { "application/json": { "schema": component_ref("SwitchMetrics") } } },
                     "503": { "description": "No fresh sample is available." },
                     "default": legacy
                 }
@@ -1058,7 +1131,8 @@ fn access_paths() -> Vec<(String, Value)> {
                 "summary": "Learned unicast MAC addresses on the switch",
                 "operationId": "getSwitchMacs",
                 "responses": {
-                    "200": { "description": "Up to 512 learned entries with port, MAC address and optional VLAN ID. The truncated flag indicates more entries were available." },
+                    "200": { "description": "Up to 512 learned entries with port, MAC address and optional VLAN ID. The truncated flag indicates more entries were available.",
+                             "content": { "application/json": { "schema": component_ref("SwitchMacs") } } },
                     "503": { "description": "The bridge dump could not be read or exceeded 256 KiB." },
                     "default": legacy
                 }
@@ -1071,7 +1145,8 @@ fn access_paths() -> Vec<(String, Value)> {
                     "summary": "QoS capability, port policy, and pending trial",
                     "operationId": "getSwitchQos",
                     "responses": {
-                        "200": { "description": "Current QoS state, including whether the driver supports QoS." },
+                        "200": { "description": "Current QoS state, including whether the driver supports QoS.",
+                                 "content": { "application/json": { "schema": component_ref("QosState") } } },
                         "503": { "description": "QoS is temporarily unreadable." },
                         "default": legacy
                     }
@@ -1105,7 +1180,8 @@ fn access_paths() -> Vec<(String, Value)> {
                         }
                     }}},
                     "responses": {
-                        "200": { "description": "QoS state after the change." },
+                        "200": { "description": "QoS state after the change.",
+                                 "content": { "application/json": { "schema": component_ref("QosState") } } },
                         "400": { "description": "Invalid policy or trial ID. A low-uplink refusal names allow_low_uplink_rates in the response." },
                         "403": { "description": "Confirmation came from the board itself." },
                         "409": { "description": "Another network trial is pending or the trial changed during confirmation or rollback." },
@@ -1154,7 +1230,8 @@ fn access_paths() -> Vec<(String, Value)> {
                                     the path of the copy a confirmed change made of a \
                                     hand-written file, or `null`.",
                     "responses": {
-                        "200": { "description": "The address, as the daemon sees it." },
+                        "200": { "description": "The address, as the daemon sees it.",
+                                 "content": { "application/json": { "schema": component_ref("AddressView") } } },
                         "default": legacy
                     }
                 },
@@ -1197,7 +1274,8 @@ fn access_paths() -> Vec<(String, Value)> {
                         }
                     })}}},
                     "responses": {
-                        "202": { "description": "Applied, and waiting: token, applied_at, window_s." },
+                        "202": { "description": "Applied, and waiting: token, applied_at, window_s.",
+                                 "content": { "application/json": { "schema": component_ref("AddressPending") } } },
                         "409": { "description": "A QoS trial is pending, there is no br0 to change, or the interfaces file was written by hand and replace_hand_written was not sent. Nothing was changed.",
                                  "content": { "application/json": { "schema": legacy_error.clone() } } },
                         "default": legacy
@@ -1225,7 +1303,8 @@ fn access_paths() -> Vec<(String, Value)> {
                         "required": ["token"]
                     })}}},
                     "responses": {
-                        "200": { "description": "Kept and written; the view, as GET returns it." },
+                        "200": { "description": "Kept and written; the view, as GET returns it.",
+                                 "content": { "application/json": { "schema": component_ref("AddressView") } } },
                         "default": legacy
                     }
                 }
@@ -1240,7 +1319,8 @@ fn access_paths() -> Vec<(String, Value)> {
                     "description": "Rather than waiting out the window. Open to the board itself: \
                                     this is the direction that cannot strand anybody.",
                     "responses": {
-                        "200": { "description": "Reverted; the view, as GET returns it." },
+                        "200": { "description": "Reverted; the view, as GET returns it.",
+                                 "content": { "application/json": { "schema": component_ref("AddressView") } } },
                         "default": legacy
                     }
                 }
@@ -1262,7 +1342,8 @@ fn access_paths() -> Vec<(String, Value)> {
                         "description": "An address document."
                     })}}},
                     "responses": {
-                        "200": { "description": "The verdict: document, refusal, warnings." },
+                        "200": { "description": "The verdict: document, refusal, warnings.",
+                                 "content": { "application/json": { "schema": component_ref("AddressVerdict") } } },
                         "default": legacy
                     }
                 }
@@ -1277,7 +1358,8 @@ fn access_paths() -> Vec<(String, Value)> {
                     "description": "Prefix range and the confirm window's default, minimum and \
                                     maximum, so no client hard-codes a number the daemon publishes.",
                     "responses": {
-                        "200": { "description": "prefix_min, prefix_max, window_default_s, window_min_s, window_max_s." },
+                        "200": { "description": "prefix_min, prefix_max, window_default_s, window_min_s, window_max_s.",
+                                 "content": { "application/json": { "schema": component_ref("AddressLimits") } } },
                         "default": legacy
                     }
                 }
@@ -1661,13 +1743,7 @@ fn access_paths() -> Vec<(String, Value)> {
                     })}}},
                     "responses": {
                         "202": { "description": "Stored; a reload is required.",
-                                 "content": { "application/json": { "schema": json!({
-                                     "type": "object",
-                                     "properties": {
-                                         "reload_required": { "type": "boolean" },
-                                         "detail": { "type": "string" }
-                                     }
-                                 })}}},
+                                 "content": { "application/json": { "schema": component_ref("ReloadRequired") } } },
                         "default": legacy
                     }
                 },
@@ -1679,7 +1755,8 @@ fn access_paths() -> Vec<(String, Value)> {
                                     the board's own interface with a password. Also refused when config.yaml \
                                     pins the path.",
                     "responses": {
-                        "202": { "description": "Removed; a reload is required." },
+                        "202": { "description": "Removed; a reload is required.",
+                             "content": { "application/json": { "schema": component_ref("ReloadRequired") } } },
                         "default": legacy
                     }
                 }
@@ -1710,11 +1787,6 @@ pub fn document() -> Value {
                 alias.ty
             ),
             "responses": {
-                "200": {
-                    "description": "The result.",
-                    "content": { "application/json": { "schema": {} } }
-                },
-                "204": { "description": "Done, with nothing to report." },
                 "default": {
                     "description": "A refusal, RFC 9457.",
                     "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
@@ -1754,17 +1826,23 @@ pub fn document() -> Value {
             });
         }
 
-        match schemas.iter().find(|(path, _)| *path == alias.path) {
-            Some((_, schema)) if alias.method == Method::Get => {
-                operation["responses"]["200"]["content"]["application/json"]["schema"] =
-                    schema.clone();
+        let answer = match alias.method {
+            Method::Get => schemas
+                .iter()
+                .find(|(path, _)| *path == alias.path)
+                .map(|(_, schema)| schema.clone()),
+            Method::Post => post_answer(alias),
+        };
+        let responses = &mut operation["responses"];
+        match answer {
+            Some(schema) => {
+                responses["200"] = json!({
+                    "description": "The result.",
+                    "content": { "application/json": { "schema": schema } }
+                });
             }
-            // The one write that answers with a document: the slots as they
-            // are after the cancel, so a client sees the result without a
-            // second request. Refusals are the problem document every
-            // operation carries; these two are 409s a client branches on.
-            _ if alias.ty == "uart" && alias.method == Method::Get => {
-                operation["responses"]["200"] = json!({
+            None if alias.ty == "uart" && alias.method == Method::Get => {
+                responses["200"] = json!({
                     "description": "What is in the node's console buffer: the last 16 KiB at \
                                     most, decoded as `encoding`. Reading does not empty it, so \
                                     a later request returns the same text again, plus anything \
@@ -1774,31 +1852,43 @@ pub fn document() -> Value {
                     "content": { "text/plain": { "schema": { "type": "string" } } }
                 });
             }
-            _ if alias.ty == "firmware_unstage" => {
-                operation["responses"]["200"]["description"] = json!(
+            // The one operation that never succeeds.
+            None if alias.ty == "sdcard" => {
+                responses["501"] = json!({
+                    "description": "Always: formatting the card is not implemented.",
+                    "content": { "application/problem+json": { "schema": component_ref("Problem") } }
+                });
+            }
+            None if alias.method == Method::Post => {
+                responses["204"] = json!({ "description": "Done. No body." });
+            }
+            // A read without a schema. A test refuses it.
+            None => {
+                responses["200"] = json!({
+                    "description": "The result. Its shape is not described in this document."
+                });
+            }
+        }
+        match alias.ty {
+            "config" if alias.method == Method::Post => {
+                responses["200"]["description"] = json!("What was applied, skipped, or failed.");
+            }
+            // Refusals are the problem document every operation carries;
+            // these two are 409s a client branches on.
+            "firmware_unstage" => {
+                responses["200"]["description"] = json!(
                     "Nothing is staged any more: the same document as `GET /firmware/slots`, \
                      with `update_staged` false. Cancelling when nothing is staged is not an \
                      error and answers the same."
                 );
-                operation["responses"]["200"]["content"]["application/json"]["schema"] =
-                    component_ref("FirmwareSlots");
-                operation["responses"]["409"] = json!({
+                responses["409"] = json!({
                     "description": "Refused: an install is still writing (`an update is being \
                                     staged`), or the new firmware is being checked on its first \
                                     boot. Nothing was changed; try again when it has finished.",
-                    "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+                    "content": { "application/problem+json": { "schema": component_ref("Problem") } }
                 });
             }
-            _ if UNTYPED.contains(&alias.path) => {
-                operation["responses"]["200"]["description"] = json!(
-                    "The result. Its shape is not described here: this handler assembles \
-                     its answer from several sources rather than serialising one type."
-                );
-            }
-            _ => {
-                operation["responses"]["200"]["description"] =
-                    json!("The result. Its shape is not described in this document.");
-            }
+            _ => {}
         }
 
         let entry = paths
@@ -1948,7 +2038,7 @@ pub fn document() -> Value {
                     "description": "How this request was authenticated.",
                     "properties": {
                         "name": { "type": "string" },
-                        "scheme": { "type": "string", "enum": ["mtls", "token", "basic", "loopback", "none"] }
+                        "scheme": { "type": "string", "enum": ["mtls", "bearer", "basic", "loopback", "none"] }
                     },
                     "required": ["name", "scheme"]
                 },
@@ -2545,49 +2635,189 @@ mod tests {
         says_zero_and_false(park["description"].as_str().expect("park text"), "park");
     }
 
+    fn schema_is_typed(schema: &Value) -> bool {
+        if schema.is_null() || schema == &json!({}) {
+            return false;
+        }
+        schema.get("$ref").is_some()
+            || schema.get("type").is_some()
+            || schema.get("properties").is_some()
+            || schema.get("items").is_some()
+            || schema.get("enum").is_some()
+            || schema.get("oneOf").is_some()
+            || schema.get("allOf").is_some()
+            || schema.get("anyOf").is_some()
+    }
+
+    /// Operations whose answer has data and no schema, as `(path, method)`.
+    ///
+    /// Empty, and meant to stay that way. Adding one is a deliberate act with
+    /// a reason beside it; leaving one out fails the test below.
+    const UNTYPED: &[(&str, &str)] = &[];
+
+    /// Operations that answer 200 with an empty body. A 204 would say it
+    /// better, and would change what `tpi` and the web interface get.
+    const EMPTY_BODY: &[(&str, &str)] = &[
+        ("/api/bmc/upload/{handle}", "post"),
+        ("/api/bmc/upload/{handle}/cancel", "post"),
+    ];
+
+    /// Every success answer of an operation, by status.
+    fn successes(op: &Value) -> Vec<(&String, &Value)> {
+        op["responses"]
+            .as_object()
+            .expect("responses")
+            .iter()
+            .filter(|(status, _)| status.starts_with('2'))
+            .collect()
+    }
+
+    fn is_described(status: &str, answer: &Value) -> bool {
+        match answer.get("content").and_then(Value::as_object) {
+            Some(content) => {
+                !content.is_empty()
+                    && content
+                        .values()
+                        .all(|media| schema_is_typed(&media["schema"]))
+            }
+            None => status == "204",
+        }
+    }
+
+    /// A session was described as `token`, which the daemon never sends.
+    #[test]
+    fn access_names_the_login_schemes_the_daemon_sends() {
+        let doc = document().to_string();
+        assert!(doc.contains(r#"["mtls","bearer","basic","loopback","none"]"#));
+    }
+
     /// The one that stops the undescribed list growing by accident.
     ///
-    /// Every read operation is either described by a schema or named in
-    /// `UNTYPED`. Adding an endpoint and saying nothing about what it answers
-    /// with fails here, which is the only moment anybody is thinking about it.
+    /// Every operation in the document, whatever its method and whether or
+    /// not it is an alias, says what it answers: a schema, or that there is
+    /// no body. Adding an endpoint and saying nothing about what it answers
+    /// with fails here.
     #[test]
-    fn every_read_operation_is_described_or_declared_undescribed() {
-        let described: Vec<&str> = response_schemas().iter().map(|(path, _)| *path).collect();
-
-        let missing: Vec<&str> = ALIASES
-            .iter()
-            .filter(|alias| alias.method == Method::Get)
-            .map(|alias| alias.path)
-            .filter(|path| !described.contains(path) && !UNTYPED.contains(path))
-            .collect();
-
+    fn every_operation_describes_its_answer_or_is_declared_undescribed() {
+        let doc = document();
+        let mut missing = Vec::new();
+        for (path, methods) in doc["paths"].as_object().unwrap() {
+            for (method, op) in methods.as_object().unwrap() {
+                let name = (path.as_str(), method.as_str());
+                let successes = successes(op);
+                if name == ("/api/bmc/sdcard/format", "post") {
+                    assert!(successes.is_empty(), "formatting is not implemented");
+                    continue;
+                }
+                assert!(!successes.is_empty(), "{method} {path} never succeeds");
+                for (status, answer) in successes {
+                    if EMPTY_BODY.contains(&name) {
+                        let text = answer["description"].as_str().unwrap();
+                        assert!(answer.get("content").is_none(), "{method} {path}");
+                        assert!(text.ends_with("No body."), "{method} {path}: {text}");
+                    } else if !UNTYPED.contains(&name) && !is_described(status, answer) {
+                        missing.push(format!("{method} {path} {status}"));
+                    }
+                }
+            }
+        }
         assert!(
             missing.is_empty(),
-            "these read operations describe no response and are not in UNTYPED: {:?}",
-            missing
+            "these answers have no schema and are not in UNTYPED: {missing:?}"
         );
     }
 
-    /// `UNTYPED` must not name something that is described, or an operation
-    /// that no longer exists -- either way it is a stale claim about the API.
+    /// The other half: an entry in a list above that is described after all,
+    /// or that names an operation that no longer exists, is a stale claim.
     #[test]
     fn nothing_is_both_described_and_declared_undescribed() {
-        let described: Vec<&str> = response_schemas().iter().map(|(path, _)| *path).collect();
-        let read_paths: Vec<&str> = ALIASES
-            .iter()
-            .filter(|alias| alias.method == Method::Get)
-            .map(|alias| alias.path)
-            .collect();
+        let doc = document();
+        for (path, method) in UNTYPED.iter().chain(EMPTY_BODY) {
+            let op = &doc["paths"][*path][*method];
+            assert!(op.is_object(), "{method} {path} is not an operation");
+            assert!(
+                successes(op)
+                    .iter()
+                    .any(|(status, answer)| !is_described(status, answer)),
+                "{method} {path} is described and also listed as undescribed"
+            );
+        }
+    }
 
-        for path in UNTYPED {
-            assert!(
-                !described.contains(path),
-                "{path} is described and also listed as undescribed"
+    /// What the handlers build for these answers, against the schema.
+    #[test]
+    fn the_answers_without_a_get_match_their_schema() {
+        assert_valid(
+            "FirmwareStaged",
+            &json!(crate::api::responses::FirmwareStaged {
+                staged: "v2.72.0".into(),
+                source: "fork".into(),
+            }),
+        );
+        assert_valid(
+            "ReloadRequired",
+            &json!(crate::api::responses::ReloadRequired {
+                reload_required: true,
+                detail: "Removed.",
+            }),
+        );
+        let doc = document();
+        let answer = |path: &str, method: &str, status: &str| {
+            doc["paths"][path][method]["responses"][status]["content"]["application/json"]["schema"]
+                ["$ref"]
+                .clone()
+        };
+        for method in ["put", "delete"] {
+            assert_eq!(
+                answer("/api/bmc/access/client-ca", method, "202"),
+                "#/components/schemas/ReloadRequired"
             );
-            assert!(
-                read_paths.contains(path),
-                "{path} is listed as undescribed and is not a read operation"
-            );
+        }
+        assert_eq!(
+            answer("/api/bmc/firmware/install", "post", "200"),
+            "#/components/schemas/FirmwareStaged"
+        );
+    }
+
+    #[test]
+    fn the_network_and_config_answers_are_described() {
+        let doc = document();
+        let paths = &doc["paths"];
+        assert_eq!(
+            paths["/api/bmc/network/switch"]["get"]["responses"]["200"]["content"]
+                ["application/json"]["schema"]["$ref"],
+            "#/components/schemas/SwitchView"
+        );
+        assert_eq!(
+            paths["/api/bmc/network/address"]["get"]["responses"]["200"]["content"]
+                ["application/json"]["schema"]["$ref"],
+            "#/components/schemas/AddressView"
+        );
+        assert_eq!(
+            paths["/api/bmc/network/address/limits"]["get"]["responses"]["200"]["content"]
+                ["application/json"]["schema"]["$ref"],
+            "#/components/schemas/AddressLimits"
+        );
+        assert_eq!(
+            paths["/api/bmc/network/switch/qos"]["get"]["responses"]["200"]["content"]
+                ["application/json"]["schema"]["$ref"],
+            "#/components/schemas/QosState"
+        );
+        assert_eq!(
+            paths["/api/bmc/config"]["post"]["responses"]["200"]["content"]["application/json"]
+                ["schema"]["$ref"],
+            "#/components/schemas/ImportReport"
+        );
+        let components = doc["components"]["schemas"].as_object().unwrap();
+        for name in [
+            "SwitchView",
+            "AddressView",
+            "QosState",
+            "SwitchPending",
+            "AddressPending",
+            "ImportReport",
+        ] {
+            assert!(components.contains_key(name), "missing component {name}");
         }
     }
 

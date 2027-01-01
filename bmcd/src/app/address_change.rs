@@ -42,6 +42,7 @@ pub use crate::app::change_window::{DEFAULT_WINDOW, MAX_WINDOW, MIN_WINDOW};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[schemars(rename = "AddressRevertReason")]
 pub enum RevertReason {
     NotConfirmed,
     Requested,
@@ -51,6 +52,7 @@ pub enum RevertReason {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[schemars(rename = "AddressRevertRecord")]
 pub struct RevertRecord {
     pub at: SystemTime,
     pub reason: RevertReason,
@@ -62,6 +64,7 @@ pub struct RevertRecord {
 
 /// A change that has been applied and is waiting to be proved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[schemars(rename = "AddressPending")]
 pub struct Pending {
     /// Returned by apply and required by confirm, so a confirm cannot land on
     /// a different change than the one its sender saw.
@@ -70,6 +73,7 @@ pub struct Pending {
     /// What to put back. Held rather than re-read, because reading it back
     /// would mean asking the network we have just changed.
     #[serde(skip)]
+    #[schemars(skip)]
     pub snapshot: AddressDocument,
     pub applied_at: SystemTime,
     pub window_s: u64,
