@@ -13,8 +13,7 @@ rm -rf /run/bmcd /run/bmcd.pid
 mkdir -p /run/bmcd-sim
 find /run/bmcd-sim -mindepth 1 -delete
 
-mkdir -p /etc/ssl/certs /srv/bmcd/www
-: > /run/bmcd-sim/cmdline
+mkdir -p /etc/ssl/certs /srv/bmcd/www /mnt/sdcard
 
 # First start: no password is in the image. A later start keeps whatever
 # the API changed.
@@ -44,7 +43,9 @@ alive() {
     pid=$(cat "$pidfile" 2>/dev/null) && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
 }
 
+/usr/libexec/bmcd-stub/new-settings
 /etc/init.d/S94bmcd start
+/usr/libexec/bmcd-stub/postupdate > /dev/console 2>&1 &
 
 trap stop TERM INT
 

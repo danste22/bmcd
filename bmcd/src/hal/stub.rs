@@ -29,6 +29,7 @@ mod pin_controller;
 mod power_controller;
 mod qos;
 mod serial;
+mod storage;
 
 pub use board::*;
 pub use net::*;
@@ -36,3 +37,4 @@ pub use pin_controller::*;
 pub use power_controller::*;
 pub use qos::*;
 pub use serial::*;
+pub use storage::*;

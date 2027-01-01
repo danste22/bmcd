@@ -5,6 +5,7 @@
 //! functions for the simulated board, so the rest of the daemon asks
 //! `crate::hal` and does not know which of the two answers.
 use crate::app::address_applier::ApplyError;
+use crate::hal::NodeId;
 use board_info::{BoardInfo, BoardInfoAttribute};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -68,6 +69,16 @@ pub fn simulated_command(_program: &str, _args: &[&str]) -> Option<Result<String
 
 /// Nothing is simulated: the bridge is asked.
 pub fn simulated_mac_table() -> Option<Vec<u8>> {
+    None
+}
+
+/// Nothing is simulated: the file system is asked.
+pub fn presents_as_mounted(_directory: &Path) -> bool {
+    false
+}
+
+/// Nothing is simulated: the node is looked for on the USB port.
+pub fn simulated_node(_node: NodeId) -> Option<io::Result<PathBuf>> {
     None
 }
 

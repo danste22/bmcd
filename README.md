@@ -536,6 +536,29 @@ container is a power cut for every revision. What a board has in flash stays:
 settings, address, host name, and which nodes were on. What the daemon asked
 the board to do is listed in `/run/bmcd-sim/calls.log`.
 
+The firmware on offer is a fixed list and never comes from a network; `v9.9.9`
+is its newer release. An install writes the image to a simulated flash, and the
+board's own `osunstage` takes it back. A reboot, or a restart of the container,
+starts the staged image, and the board's own `S99postupdate` then keeps it or
+goes back to the old one. To see it go back, upload a file named
+`tp2-bmc-firmware-ota-v9.9.10.tpu` with the one line `VERSION=v1.0.0`: an image
+that is not what it was staged as. All this changes what the board reports, not
+the daemon that runs. Flashing a node writes the file `/var/lib/bmcd-sim/nodes/nodeN.img`.
+The microSD card is the directory `/mnt/sdcard`; formatting it answers 501, as
+on a board.
+
+`BMCD_STORAGE_FAILED=1` makes a new board whose settings volume is damaged, to
+try the storage repair. The repair restarts the board with empty settings. The
+password is then the factory password `turing`, as on a board, and has to be
+changed first.
+
+Two tests run the board's `osunstage` and need a checkout of BMC-Firmware:
+
+```
+BMCD_FIRMWARE_SBIN=/path/to/BMC-Firmware/tp2bmc/board/tp2bmc/overlay/sbin \
+  cargo test -p bmcd --features stubbed --bin bmcd -- --ignored board_programs
+```
+
 **Clippy is at zero warnings on `hive`, and should stay there.** The three
 warnings inherited from the `v2.3.7` tag — `rand::thread_rng` deprecated twice
 in test helpers, and `needless_lifetimes` on `WriteMonitor` — were fixed on

@@ -310,6 +310,9 @@ fn run(program: &str, args: &[&str]) -> Result<String, String> {
             net.gateway = None;
             Ok(())
         }),
+        ("ubirmvol", ["/dev/ubi0", "-N", name]) => super::storage::remove_volume(name)
+            .map(|()| String::new())
+            .map_err(|e| e.to_string()),
         ("/etc/init.d/S50mdnsd", ["restart"]) => Ok(String::new()),
         _ => Err("the simulated board does not know this command".to_string()),
     }

@@ -6,7 +6,7 @@
 //! `BMCD_STUB_REVISION` is the revision the container was started with
 //! (default `v2.5`). `BMCD_STUB_PASSWORD` is the root password.
 
-use reqwest::{Method, Response, StatusCode};
+use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -15,32 +15,6 @@ use std::time::{Duration, Instant};
 /// Operations the walk does not call, and why. Every other operation of the
 /// OpenAPI document has to be called, so a passing walk hides none.
 const NOT_YET: &[(&str, &[&str])] = &[
-    (
-        "PR 4: firmware, flash and storage",
-        &[
-            "post /api/bmc",
-            "get /api/bmc/firmware/available",
-            "get /api/bmc/firmware/check",
-            "post /api/bmc/firmware/image",
-            "post /api/bmc/firmware/install",
-            "get /api/bmc/firmware/slots",
-            "get /api/bmc/firmware/sources",
-            "post /api/bmc/firmware/sources",
-            "post /api/bmc/firmware/unstage",
-            "post /api/bmc/flash",
-            "post /api/bmc/node-to-msd",
-            "get /api/bmc/sdcard",
-            "get /api/bmc/sdcard/files",
-            "post /api/bmc/sdcard/format",
-            "get /api/bmc/storage",
-            "post /api/bmc/storage/repair",
-            "get /api/bmc/transfer",
-            "post /api/bmc/upload/{handle}",
-            "post /api/bmc/upload/{handle}/cancel",
-            "post /api/bmc/usb-boot",
-            "post /api/bmc/usb-boot/clear",
-        ],
-    ),
     ("the image runs no collector", &["post /api/bmc/otlp/test"]),
     ("the image runs no CA", &["post /api/bmc/tls/acme/renew"]),
 ];
@@ -84,17 +58,45 @@ impl Bmc {
 
     /// After a request that ends the daemon: until it is gone and back.
     async fn wait_restart(&self) {
+        self.wait_restart_as(&password()).await;
+    }
+
+    async fn wait_restart_as(&self, password: &str) {
         let started = Instant::now();
         let mut was_down = false;
         while started.elapsed() < Duration::from_secs(30) {
             let up = self.is_up().await;
             if up && was_down {
-                return self.sign_in(&password()).await;
+                return self.sign_in(password).await;
             }
             was_down |= !up;
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         panic!("the daemon did not restart");
+    }
+
+    /// Waits until the board is up, says `verdict` about the last update, and
+    /// runs from the volume it will start from again.
+    async fn decided(&self, verdict: &str) -> Value {
+        let mut last = Value::Null;
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(40) {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if !self.is_up().await {
+                continue;
+            }
+            self.sign_in(&password()).await;
+            let answer = self.request(Method::GET, "/api/bmc/firmware/slots");
+            let Ok(answer) = answer.send().await else {
+                continue;
+            };
+            last = answer.json().await.unwrap_or_default();
+            let said = last["last_promotion"]["message"].as_str().unwrap_or("");
+            if said.contains(verdict) && last["running"]["volume"] == "rootfs" {
+                return last;
+            }
+        }
+        panic!("no {verdict:?} in {last}");
     }
 
     async fn sign_in(&self, password: &str) {
@@ -107,14 +109,16 @@ impl Bmc {
         self.token.replace(token.to_string());
     }
 
-    async fn send(&self, method: Method, path: &str, body: Option<Value>) -> Response {
+    fn request(&self, method: Method, path: &str) -> RequestBuilder {
         let operation = path.split('?').next().unwrap_or(path).to_string();
         self.called.borrow_mut().insert((method.clone(), operation));
-        let token = self.token.borrow().clone();
-        let mut request = self
-            .client
+        self.client
             .request(method, format!("{}{path}", self.base))
-            .bearer_auth(token);
+            .bearer_auth(self.token.borrow())
+    }
+
+    async fn send(&self, method: Method, path: &str, body: Option<Value>) -> Response {
+        let mut request = self.request(method, path);
         if let Some(body) = body {
             request = request.json(&body);
         }
@@ -144,6 +148,52 @@ impl Bmc {
         let what = format!("{method} {path}");
         let answer = self.send(method, path, body).await;
         assert_eq!(answer.status().as_u16(), status, "{what}");
+    }
+
+    /// Starts a transfer with `start`, and sends an image or cancels it.
+    async fn upload(&self, start: &str, send: bool) {
+        self.upload_image(start, b"a simulated image", send).await;
+    }
+
+    async fn upload_image(&self, start: &str, image: &[u8], send: bool) {
+        let start = format!("{start}&length={}", image.len());
+        let handle = self.ok(Method::POST, &start, None).await["handle"].clone();
+        let path = format!("/api/bmc/upload/{handle}");
+        if !send {
+            let cancel = format!("{path}/cancel");
+            self.ok(Method::POST, &cancel, None).await;
+            return self.transfer_ends(&start, "Error").await;
+        }
+        let mut body = b"--image\r\n\
+            Content-Disposition: form-data; name=\"file\"; filename=\"image\"\r\n\r\n"
+            .to_vec();
+        body.extend_from_slice(image);
+        body.extend_from_slice(b"\r\n--image--\r\n");
+        let answer = self
+            .request(Method::POST, &path)
+            .header("Content-Type", "multipart/form-data; boundary=image")
+            .body(body)
+            .send()
+            .await
+            .expect("an answer");
+        assert_eq!(answer.status(), StatusCode::OK, "{start}");
+        self.transfer_ends(&start, "Done").await;
+    }
+
+    async fn transfer_ends(&self, what: &str, how: &str) {
+        // A flash keeps the node off for five seconds first.
+        for _ in 0..200 {
+            let transfer = self.get("/api/bmc/transfer").await;
+            if transfer.get(how).is_some() {
+                return;
+            }
+            let ended = ["Done", "Error"]
+                .iter()
+                .any(|end| transfer.get(end).is_some());
+            assert!(!ended, "{what}: {transfer}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("{what} does not end");
     }
 
     /// Every operation of the document was called, or is in [`NOT_YET`].
@@ -214,7 +264,11 @@ async fn stubbed_api_walk() {
     walk_settings(&bmc).await;
     walk_access(&bmc).await;
     walk_tls(&bmc).await;
+    walk_firmware(&bmc).await;
+    walk_flash(&bmc).await;
+    walk_storage(&bmc).await;
     walk_restarts(&bmc).await;
+    walk_updates(&bmc).await;
     bmc.assert_coverage().await;
 }
 
@@ -587,6 +641,93 @@ fn certificate() -> (String, String) {
     (read(certificate), read(key))
 }
 
+async fn walk_firmware(bmc: &Bmc) {
+    const SLOTS: &str = "/api/bmc/firmware/slots";
+    const INSTALL: &str = "/api/bmc/firmware/install";
+    const UNSTAGE: &str = "/api/bmc/firmware/unstage";
+    let slots = bmc.get(SLOTS).await;
+    assert_eq!(slots["running"]["volume"], "rootfs");
+    assert_eq!(slots["rollback"]["volume"], "rootfs_prev");
+    assert_eq!(slots["update_staged"], false);
+    let running = bmc.get("/api/bmc/about").await["version"].clone();
+    assert_eq!(slots["running"]["version"], running);
+
+    let sources = bmc.get("/api/bmc/firmware/sources").await;
+    assert_eq!(
+        bmc.post("/api/bmc/firmware/sources", sources.clone()).await,
+        sources
+    );
+    let available = bmc.get("/api/bmc/firmware/available").await;
+    assert_eq!(available["running"], running);
+    let offered = available["sources"][0]["candidates"]
+        .as_array()
+        .expect("candidates");
+    let relation = |version: &Value| {
+        let offer = offered.iter().find(|offer| offer["version"] == *version);
+        offer.expect("an offer")["relation"].clone()
+    };
+    assert_eq!(relation(&json!("v9.9.9")), "newer");
+    assert_eq!(relation(&running), "current");
+    let check = bmc.get("/api/bmc/firmware/check").await;
+    assert_eq!(check["stable"]["target"], "v9.9.9");
+    assert_eq!(check["stable"]["update_available"], true);
+
+    let fork = |version: &str| json!({"source": "fork", "version": version});
+    bmc.refused(Method::POST, INSTALL, Some(fork("v2.1.0")), 400)
+        .await;
+    bmc.post(INSTALL, fork("v9.9.9")).await;
+    let slots = bmc.get(SLOTS).await;
+    assert_eq!(slots["update_staged"], true);
+    assert_eq!(slots["staged"]["version"], "v9.9.9");
+    bmc.refused(Method::POST, INSTALL, Some(fork("v9.9.9")), 409)
+        .await;
+    assert_eq!(bmc.post(UNSTAGE, json!({})).await["staged"], Value::Null);
+
+    // An image of our own, sent in both forms the API has.
+    for form in [
+        "/api/bmc/firmware/image?",
+        "/api/bmc?opt=set&type=firmware&",
+    ] {
+        bmc.upload(&format!("{form}file=tp2-bmc-firmware-ota-v9.9.9.tpu"), true)
+            .await;
+        let slots = bmc.get(SLOTS).await;
+        assert_eq!(slots["update_staged"], true, "{form}");
+        bmc.post(UNSTAGE, json!({})).await;
+    }
+    bmc.upload("/api/bmc/firmware/image?park=1&file=parked.tpu", true)
+        .await;
+    let files = bmc.get("/api/bmc/sdcard/files?path=firmware").await;
+    assert!(files.to_string().contains("parked.tpu"), "{files}");
+}
+
+/// The daemon reads the node's storage back and compares it, so a transfer
+/// that is done has been written.
+async fn walk_flash(bmc: &Bmc) {
+    bmc.upload("/api/bmc/flash?node=1&file=node.img", true)
+        .await;
+    bmc.upload("/api/bmc/flash?node=1&file=node.img", false)
+        .await;
+
+    let node = json!({"node": 0});
+    bmc.post("/api/bmc/usb-boot", node.clone()).await;
+    bmc.post("/api/bmc/usb-boot/clear", json!({})).await;
+    bmc.post("/api/bmc/node-to-msd", node).await;
+}
+
+async fn walk_storage(bmc: &Bmc) {
+    let card = bmc.get("/api/bmc/sdcard").await;
+    assert!(card[0]["total"].as_u64() > Some(0), "{card}");
+    // No board formats its card.
+    bmc.refused(Method::POST, "/api/bmc/sdcard/format", Some(json!({})), 501)
+        .await;
+
+    let storage = bmc.get("/api/bmc/storage").await;
+    assert_eq!(storage["state"], "persistent");
+    let confirm = Some(json!({"confirm": true}));
+    bmc.refused(Method::POST, "/api/bmc/storage/repair", confirm, 409)
+        .await;
+}
+
 /// What a reload and a reboot of the BMC keep.
 async fn walk_restarts(bmc: &Bmc) {
     bmc.post("/api/bmc/reset", json!({"node": 0})).await;
@@ -613,6 +754,31 @@ async fn walk_restarts(bmc: &Bmc) {
     }
 }
 
+/// A reboot starts the staged image, and the board's own S99postupdate decides
+/// about it.
+async fn walk_updates(bmc: &Bmc) {
+    let first = bmc.get("/api/bmc/about").await["version"].clone();
+    let install = json!({"source": "fork", "version": "v9.9.9"});
+    bmc.post("/api/bmc/firmware/install", install).await;
+    bmc.post("/api/bmc/reboot", json!({})).await;
+    let slots = bmc.decided("recorded the running image").await;
+    assert_eq!(slots["running"]["volume"], "rootfs");
+    assert_eq!(slots["running"]["version"], "v9.9.9");
+    assert_eq!(slots["rollback"]["version"], first);
+    assert_eq!(slots["update_staged"], false);
+    assert_eq!(bmc.get("/api/bmc/about").await["version"], "v9.9.9");
+
+    // An image that is not what it was staged as.
+    let name = "/api/bmc/firmware/image?file=tp2-bmc-firmware-ota-v9.9.10.tpu";
+    bmc.upload_image(name, b"VERSION=v1.0.0\n", true).await;
+    bmc.post("/api/bmc/reboot", json!({})).await;
+    let slots = bmc.decided("rolling back").await;
+    assert_eq!(slots["running"]["volume"], "rootfs");
+    assert_eq!(slots["running"]["version"], "v9.9.9");
+    assert_eq!(slots["update_staged"], false);
+    assert_state_is_kept(bmc).await;
+}
+
 /// Whether node 1 has got power since the daemon started.
 async fn has_booted(bmc: &Bmc) -> bool {
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -633,11 +799,48 @@ async fn assert_state_is_kept(bmc: &Bmc) {
     assert_eq!(qos["ports"][0]["ingress"], 8000);
 }
 
+/// For a container started with `BMCD_STORAGE_FAILED=1`.
+#[tokio::test]
+#[ignore]
+async fn stubbed_storage_repair_walk() {
+    let bmc = Bmc::connect(&password()).await;
+    let storage = bmc.get("/api/bmc/storage").await;
+    assert_eq!(storage["state"], "temporary");
+    assert_eq!(storage["repairable"], true);
+    bmc.post("/api/bmc/hostname", json!({"name": "stub-bmc"}))
+        .await;
+    bmc.post("/api/bmc/ntp", json!({"servers": "192.0.2.1"}))
+        .await;
+    let switch = "/api/bmc/network/switch";
+    let lag = json!({"preset": "flat", "second_uplink": "lag"});
+    let pending = bmc.ok(Method::PUT, switch, Some(lag)).await;
+    let token = json!({"token": pending["token"]});
+    bmc.post("/api/bmc/network/switch/confirm", token).await;
+    bmc.post("/api/bmc/power", json!({"node1": "1"})).await;
+
+    bmc.post("/api/bmc/storage/repair", json!({"confirm": true}))
+        .await;
+    // Nothing is left of the settings, and the password is one of them.
+    bmc.wait_restart_as("turing").await;
+    assert_eq!(bmc.get("/api/bmc/storage").await["state"], "persistent");
+    leave_the_factory_password(&bmc).await;
+    let names = bmc.get("/api/bmc/hostname").await;
+    assert_eq!(names["hostname"], "turingpi");
+    assert_eq!(bmc.get("/api/bmc/ntp").await["servers"], json!([]));
+    let switch = bmc.get(switch).await;
+    assert_ne!(switch["running"]["second_uplink"], "lag", "{switch}");
+}
+
 /// For a container started with `BMCD_FACTORY_PASSWORD=1`.
 #[tokio::test]
 #[ignore]
 async fn stubbed_factory_walk() {
     let bmc = Bmc::connect("turing").await;
+    leave_the_factory_password(&bmc).await;
+}
+
+/// While the factory password stands, only what changes it is allowed.
+async fn leave_the_factory_password(bmc: &Bmc) {
     bmc.refused(Method::GET, "/api/bmc/about", None, 403).await;
     bmc.get("/api/bmc/access").await;
     let change = json!({

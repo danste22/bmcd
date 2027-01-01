@@ -32,7 +32,7 @@ const VOLATILE: [&str; 10] = [
 ];
 /// What else is in the simulation root. A directory with anything beyond the
 /// two lists is not one, and `BMCD_SIM_ROOT` must not name it.
-const KEPT: [&str; 4] = ["booted", "calls.log", "cmdline", "state"];
+const KEPT: [&str; 3] = ["booted", "calls.log", "state"];
 
 /// What reboots the simulated board. The `shutdown` of the computer it runs on
 /// is never called.
@@ -224,8 +224,9 @@ pub fn start(arguments: &ArgMatches) -> anyhow::Result<()> {
     if let Some(root) = std::env::var_os("BMCD_SIM_ROOT") {
         name_root(root.into());
     }
+    let failed_storage = std::env::var_os("BMCD_STORAGE_FAILED").is_some_and(|set| set == "1");
     // The consoles are this process's, so every start makes them.
-    let laid_out = lay_out(chosen).and_then(|()| super::serial::boot());
+    let laid_out = lay_out(chosen, failed_storage).and_then(|()| super::serial::boot());
     laid_out.with_context(|| {
         format!(
             "cannot lay out the simulated board in {}; BMCD_SIM_ROOT names another directory",
@@ -239,7 +240,7 @@ pub fn start(arguments: &ArgMatches) -> anyhow::Result<()> {
 /// Brings the simulated board to where the daemon finds a real one. After a
 /// plain restart of the daemon that is as it was left. After a reboot, or as
 /// another revision, it is as a boot leaves it.
-fn lay_out(revision: Revision) -> io::Result<()> {
+pub(super) fn lay_out(revision: Revision, failed_storage: bool) -> io::Result<()> {
     let root = sim_root();
     fs::create_dir_all(&root)?;
     fs::create_dir_all(state_dir())?;
@@ -266,6 +267,7 @@ fn lay_out(revision: Revision) -> io::Result<()> {
     }
     super::power_controller::set_rails(rails)?;
     populate_sysfs(revision)?;
+    super::storage::boot(failed_storage)?;
     super::net::boot()?;
     super::qos::boot()?;
     name_the_board()?;
@@ -286,7 +288,7 @@ fn refuse_a_foreign_directory(root: &Path) -> io::Result<()> {
 }
 
 /// Removes a file, a link or a directory. That it is not there is fine.
-fn remove(path: &Path) -> io::Result<()> {
+pub(super) fn remove(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
         Ok(_) => fs::remove_file(path),
@@ -309,7 +311,7 @@ fn name_the_board() -> io::Result<()> {
 pub fn simulated_board() -> tempfile::TempDir {
     let dir = tempfile::TempDir::with_prefix("bmcd-sim").expect("tempdir");
     name_root(dir.path().to_path_buf());
-    lay_out(Revision::V25).expect("the simulated board");
+    lay_out(Revision::V25, false).expect("the simulated board");
     dir
 }
 
@@ -468,16 +470,16 @@ mod tests {
                 .unwrap()
         };
         for (revision, after_a_reboot) in [(Revision::V24, 0), (Revision::V25, 0b0101)] {
-            lay_out(revision).unwrap();
+            lay_out(revision, false).unwrap();
             assert_eq!(rails(), 0, "another board has just got power");
             let power = PowerController::new(revision.is_legacy()).unwrap();
             power.set_power_node(0b0101, 0b1111).await.unwrap();
 
-            lay_out(revision).unwrap();
+            lay_out(revision, false).unwrap();
             assert_eq!(rails(), 0b0101, "the daemon restarted, the board did not");
 
             fs::write(sim_root().join("reboot"), "").unwrap();
-            lay_out(revision).unwrap();
+            lay_out(revision, false).unwrap();
             assert_eq!(rails(), after_a_reboot, "{revision:?}");
             assert!(!sim_root().join("reboot").exists());
         }
@@ -488,7 +490,7 @@ mod tests {
         let dir = simulated_board();
         fs::write(dir.path().join("reboot"), "").unwrap();
         fs::create_dir(dir.path().join("Documents")).unwrap();
-        let refusal = lay_out(Revision::V25).unwrap_err().to_string();
+        let refusal = lay_out(Revision::V25, false).unwrap_err().to_string();
         assert!(refusal.contains("Documents"), "{refusal}");
         assert!(dir.path().join("sys").exists());
     }

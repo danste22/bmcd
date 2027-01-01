@@ -179,7 +179,7 @@ pub fn get_storage_info() -> Vec<StorageInfo> {
 /// What the running image says about itself, and what the EEPROM says about
 /// the board. The API layer asks here; `app` does not ask the API.
 pub(crate) async fn read_os_release() -> std::io::Result<HashMap<String, String>> {
-    let buffer = tokio::fs::read("/etc/os-release").await?;
+    let buffer = tokio::fs::read(crate::hal::path("/etc/os-release")).await?;
     let mut results = HashMap::new();
     for line in buffer.as_slice().lines() {
         let line = line?;

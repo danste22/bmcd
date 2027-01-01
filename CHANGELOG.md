@@ -33,6 +33,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   network. Deleting a certificate runs the board's generator, a reload the
   board's `S94bmcd restart`. Through a reboot the nodes stay on from v2.5; on
   v2.4 they lose their power and are switched on again.
+- **The stubbed container has flash, a microSD card and firmware.** A version
+  from a fixed list, or an image of your own, can be staged and taken back. A
+  reboot starts it, and the board's own `S99postupdate` keeps it or goes back.
+  A node can be flashed, and `BMCD_STORAGE_FAILED=1` starts a board whose
+  storage needs the repair. Nothing is fetched from a network.
 
 ### Fixed
 
