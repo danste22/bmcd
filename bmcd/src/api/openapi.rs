@@ -611,6 +611,8 @@ fn session_paths() -> Vec<(String, Value)> {
                     },
                     "400": plain_refusal("The body could not be read or is not the JSON of a login."),
                     "401": plain_refusal("The user name or the password is wrong."),
+                    "408": plain_refusal("The body did not arrive within 5 seconds."),
+                    "413": plain_refusal("The body is larger than 4 KiB."),
                     "429": plain_refusal("Too many attempts. `Retry-After` is in seconds."),
                     "default": plain_refusal("A refusal, as plain text.")
                 }
@@ -1763,8 +1765,11 @@ pub fn document() -> Value {
             // operation carries; these two are 409s a client branches on.
             _ if alias.ty == "uart" && alias.method == Method::Get => {
                 operation["responses"]["200"] = json!({
-                    "description": "What the node wrote since the last read. The path form is \
-                                    text/plain; the legacy form wraps it as \
+                    "description": "What is in the node's console buffer: the last 16 KiB at \
+                                    most, decoded as `encoding`. Reading does not empty it, so \
+                                    a later request returns the same text again, plus anything \
+                                    new. When it is full, the oldest output is dropped. The \
+                                    path form is text/plain; the legacy form wraps it as \
                                     {\"response\":[{\"uart\":\"…\"}]}.",
                     "content": { "text/plain": { "schema": { "type": "string" } } }
                 });
@@ -2190,6 +2195,13 @@ mod tests {
 
         let authenticate = &paths["/api/bmc/authenticate"]["post"];
         assert_eq!(authenticate["security"], json!([]));
+        // The audit layer answers these two before the login is read.
+        for status in ["408", "413"] {
+            assert!(
+                authenticate["responses"][status]["content"]["text/plain"].is_object(),
+                "{status}"
+            );
+        }
         let login = &authenticate["requestBody"]["content"]["application/json"]["schema"];
         assert_eq!(login["required"], json!(["username", "password"]));
 

@@ -691,7 +691,11 @@ where
                     StatusCode::PAYLOAD_TOO_LARGE,
                 );
                 return Ok(request
-                    .into_response(HttpResponse::PayloadTooLarge().body("the request is too large"))
+                    .into_response(
+                        HttpResponse::PayloadTooLarge()
+                            .content_type("text/plain; charset=utf-8")
+                            .body("the request is too large"),
+                    )
                     .map_into_right_body());
             }
             Err(BufferError::Timeout) => {
@@ -706,7 +710,11 @@ where
                     StatusCode::REQUEST_TIMEOUT,
                 );
                 return Ok(request
-                    .into_response(HttpResponse::RequestTimeout().body("the request timed out"))
+                    .into_response(
+                        HttpResponse::RequestTimeout()
+                            .content_type("text/plain; charset=utf-8")
+                            .body("the request timed out"),
+                    )
                     .map_into_right_body());
             }
             Err(BufferError::Read(err)) => {
@@ -1933,6 +1941,10 @@ mod tests {
         let (captured, _guard) = capture();
         let response = call_service(&app, request).await;
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/plain; charset=utf-8"
+        );
 
         let log = log_of(&captured);
         assert!(log.contains("action=power"), "{log}");
@@ -2170,6 +2182,10 @@ mod tests {
         let (captured, _guard) = capture();
         let response = call_service(&app, request).await;
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/plain; charset=utf-8"
+        );
 
         let log = log_of(&captured);
         assert!(log.contains("action=login"), "{log}");
@@ -2203,6 +2219,10 @@ mod tests {
         let (captured, _guard) = capture();
         let response = call_service(&app, request).await;
         assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/plain; charset=utf-8"
+        );
 
         let log = log_of(&captured);
         assert!(log.contains("action=power"), "{log}");
