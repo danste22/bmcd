@@ -28,6 +28,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   reaches a handler (401, or 403 from another site) says `text/plain` too. The
   bodies are unchanged. Reported by [@danste22](https://github.com/danste22).
 
+## [2.61.1] — 2026-12-31
+
 ### Fixed
 
 - **`node` values that used to wrap to another slot are refused**, and so are
