@@ -101,11 +101,7 @@ struct Sample {
 }
 
 fn sample(active: bool) -> Option<Sample> {
-    let uptime = read("/proc/uptime")
-        .split_whitespace()
-        .next()?
-        .parse::<f64>()
-        .ok()?;
+    let uptime = crate::hal::uptime_seconds()?;
     let ports = PORTS.map(PortCounters::read);
     let dir = crate::app::sysfs::net_class().join("bond0/bonding");
     let slaves: Vec<_> = read(dir.join("slaves"))

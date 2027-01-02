@@ -35,7 +35,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   can be changed, tried and confirmed without touching the container's own
   network. Deleting a certificate runs the board's generator, a reload the
   board's `S94bmcd restart`. Through a reboot the nodes stay on from v2.5; on
-  v2.4 they lose their power and are switched on again.
+  v2.4 they lose their power and are switched on again. Health and the switch
+  metrics share a simulated uptime that a reload does not reset.
 
 ## [2.62.1] — 2027-01-01
 

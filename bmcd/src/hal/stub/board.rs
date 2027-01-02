@@ -162,6 +162,36 @@ pub fn is_legacy_board() -> bool {
     revision().is_legacy()
 }
 
+/// Seconds since this simulated boot. Health and the switch metrics share it.
+pub fn uptime_seconds() -> Option<f64> {
+    ensure_clock().ok()?;
+    let text = fs::read_to_string(path(CLOCK)).ok()?;
+    let started: u64 = text.lines().nth(1)?.parse().ok()?;
+    let now = crate::utils::get_boottime_secs()?;
+    Some(now.saturating_sub(started) as f64)
+}
+
+/// Where the simulated clock is kept: the computer's boot id, then the
+/// boot-time second this simulated boot started.
+const CLOCK: &str = "/proc/bmcd-boot";
+
+/// Starts the clock, or starts it again when the computer has rebooted.
+/// A daemon reload leaves it alone.
+fn ensure_clock() -> io::Result<()> {
+    let id = crate::utils::get_boot_id().ok_or_else(|| io::Error::other("no boot id"))?;
+    let now = crate::utils::get_boottime_secs().ok_or_else(|| io::Error::other("no boot time"))?;
+    let file = path(CLOCK);
+    if let Ok(text) = fs::read_to_string(&file) {
+        let mut lines = text.lines();
+        if lines.next() == Some(id.as_str()) && lines.next().and_then(|s| s.parse::<u64>().ok()).is_some()
+        {
+            return Ok(());
+        }
+    }
+    fs::create_dir_all(file.parent().expect("proc"))?;
+    fs::write(file, format!("{id}\n{now}\n"))
+}
+
 /// Model and revision, and an empty serial: this is not a factory board.
 pub fn eeprom_fields() -> io::Result<[String; 3]> {
     Ok(["Turing Pi 2", revision().as_str(), ""].map(String::from))
@@ -256,6 +286,7 @@ fn lay_out(revision: Revision) -> io::Result<()> {
     let booted = root.join("booted");
     let same_board = fs::read_to_string(&booted).is_ok_and(|was| was.trim() == revision.as_str());
     if same_board && !root.join("reboot").exists() {
+        ensure_clock()?;
         return super::net::resume();
     }
 
@@ -277,6 +308,7 @@ fn lay_out(revision: Revision) -> io::Result<()> {
     super::net::boot()?;
     super::qos::boot()?;
     name_the_board()?;
+    ensure_clock()?;
     fs::write(booted, format!("{}\n", revision.as_str()))
 }
 
@@ -534,6 +566,62 @@ mod tests {
             fs::read_to_string(dir.path().join("sys/keep")).unwrap(),
             "mine\n"
         );
+    }
+
+    #[test]
+    fn a_directory_that_holds_only_dev_is_left_alone() {
+        let dir = tempfile::TempDir::with_prefix("bmcd-sim").expect("tempdir");
+        name_root(dir.path().to_path_buf());
+        fs::create_dir(dir.path().join("dev")).unwrap();
+        fs::write(dir.path().join("dev/keep"), "mine\n").unwrap();
+        let refusal = lay_out(Revision::V25).unwrap_err().to_string();
+        assert!(!refusal.is_empty(), "{refusal}");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("dev/keep")).unwrap(),
+            "mine\n"
+        );
+    }
+
+    #[test]
+    fn a_reload_keeps_the_uptime() {
+        let _dir = simulated_board();
+        let first = uptime_seconds().expect("uptime");
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        lay_out(Revision::V25).unwrap();
+        let second = uptime_seconds().expect("uptime");
+        assert!(second >= first, "{second} < {first}");
+        assert!(second >= 1.0, "{second}");
+    }
+
+    #[test]
+    fn a_new_computer_boot_resets_only_the_clock() {
+        let dir = simulated_board();
+        fs::write(path("/proc/bmcd-boot"), "not-this-boot\n0\n").unwrap();
+        let up = uptime_seconds().expect("uptime");
+        assert!(up < 5.0, "{up}");
+        assert!(dir.path().join("sys").exists());
+        assert!(dir.path().join("bmcd-sim").exists());
+    }
+
+    #[tokio::test]
+    async fn health_reports_the_simulated_clock() {
+        let _dir = simulated_board();
+        let clock = uptime_seconds().expect("uptime");
+        let health = crate::app::health_info::get_health().await;
+        let reported = health.uptime_seconds.expect("health uptime");
+        assert!(
+            (reported - clock).abs() < 2.0,
+            "health {reported} clock {clock}"
+        );
+        let host = std::fs::read_to_string("/proc/uptime")
+            .ok()
+            .and_then(|text| text.split_whitespace().next()?.parse::<f64>().ok());
+        if let Some(host) = host {
+            assert!(
+                (reported - host).abs() > 5.0 || host < 10.0,
+                "health followed the host clock {host}"
+            );
+        }
     }
 
     #[tokio::test]

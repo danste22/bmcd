@@ -162,13 +162,15 @@ pub(crate) fn available_memory() -> Option<u64> {
 /// without UBI, a board without an RTC and a board without chrony all answer
 /// 200 with the fields they can fill.
 pub async fn get_health() -> Health {
-    read_health(
+    let mut health = read_health(
         Path::new(PROC),
         &crate::app::sysfs::ubi_class(),
         &crate::app::sysfs::rtc_class(),
         read_chrony().await,
     )
-    .await
+    .await;
+    health.uptime_seconds = crate::hal::uptime_seconds();
+    health
 }
 
 async fn read_health(
