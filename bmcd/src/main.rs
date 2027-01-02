@@ -117,6 +117,7 @@ async fn main() -> anyhow::Result<()> {
     // Log export over OTLP, off unless it is set up. Started first, so that
     // what follows is in it.
     let otlp = Data::new(app::otlp::service::OtlpService::system());
+    tracing::info!("Turing Pi 2 BMC Daemon v{}", env!("CARGO_PKG_VERSION"));
     let otlp_api = otlp.clone();
 
     let (tls, served_certificate) = load_tls_config(&config.tls)?;
@@ -516,8 +517,6 @@ fn init_logger(log_config: &Log) {
         .with(syslog_layer)
         .with(app::otlp::layer(&log_config.directive))
         .init();
-
-    tracing::info!("Turing Pi 2 BMC Daemon v{}", env!("CARGO_PKG_VERSION"));
 }
 
 const SYSLOG_PATH: &str = "/dev/log";
