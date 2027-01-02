@@ -32,7 +32,7 @@ const VOLATILE: [&str; 10] = [
 ];
 /// What else is in the simulation root. A directory with anything beyond the
 /// two lists is not one, and `BMCD_SIM_ROOT` must not name it.
-const KEPT: [&str; 5] = ["bmcd-sim", "booted", "calls.log", "cmdline", "state"];
+const KEPT: [&str; 4] = ["bmcd-sim", "booted", "calls.log", "state"];
 /// Written by bmcd once the directory is accepted. A non-empty directory
 /// without it is somebody else's, even if the names look familiar.
 const MARKER: &str = "bmcd-sim";
@@ -288,10 +288,6 @@ pub(super) fn lay_out(revision: Revision, failed_storage: bool) -> io::Result<()
     refuse_a_foreign_directory(&root)?;
     mark_as_ours(&root)?;
     fs::create_dir_all(state_dir())?;
-    let cmdline = path("cmdline");
-    if !cmdline.exists() {
-        fs::write(cmdline, "")?;
-    }
 
     let booted = root.join("booted");
     let same_board = fs::read_to_string(&booted).is_ok_and(|was| was.trim() == revision.as_str());
@@ -557,12 +553,6 @@ mod tests {
         let refusal = lay_out(Revision::V25, false).unwrap_err().to_string();
         assert!(refusal.contains("Documents"), "{refusal}");
         assert!(dir.path().join("sys").exists());
-    }
-
-    #[test]
-    fn lay_out_writes_the_command_line() {
-        let dir = simulated_board();
-        assert!(dir.path().join("cmdline").exists());
     }
 
     #[test]

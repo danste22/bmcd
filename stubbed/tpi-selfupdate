@@ -67,17 +67,32 @@ release() {
 }
 
 if [ "$mode" = list ]; then
-    printf '{%s,"running":"%s","releases":[' "$source" "$running"
-    release "$edge" true
-    printf ','
-    release "$stable" false
-    printf ','
-    release "$older" false
     # A versioned running tag that is not in the catalogue is still offered,
     # as the current one. `local` is not a version and is left out.
-    if is_versioned "$running" && [ "$running" != "$edge" ] && [ "$running" != "$stable" ] && [ "$running" != "$older" ]; then
+    extra=
+    case "$running" in
+        "$edge"|"$stable"|"$older") ;;
+        *) ! is_versioned "$running" || extra=$running ;;
+    esac
+    # Newest first, like the board's own list.
+    printf '{%s,"running":"%s","releases":[' "$source" "$running"
+    comma=
+    for tag in "$edge" "$stable" "$older"; do
+        if [ -n "$extra" ] && is_newer "$extra" "$tag"; then
+            printf '%s' "$comma"
+            release "$extra" false
+            comma=,
+            extra=
+        fi
+        prerelease=false
+        [ "$tag" != "$edge" ] || prerelease=true
+        printf '%s' "$comma"
+        release "$tag" "$prerelease"
+        comma=,
+    done
+    if [ -n "$extra" ]; then
         printf ','
-        release "$running" false
+        release "$extra" false
     fi
     printf ']}\n'
     exit 0

@@ -322,6 +322,15 @@ mod tests {
         let note = || fs::read_to_string(state_dir().join("staged-firmware")).unwrap();
         let install = |args: &[&str]| run("tpi-selfupdate", args);
 
+        let listed = install(&["--list"]);
+        let listed = String::from_utf8_lossy(&listed.stdout);
+        let tags: Vec<_> = listed.split("\"tag\":\"").skip(1).collect();
+        let newest_first = ["v9.10.0-rc.1", "v9.9.9", "v2.72.0", "v2.1.0"];
+        assert_eq!(tags.len(), newest_first.len(), "{listed}");
+        for (tag, expected) in tags.iter().zip(newest_first) {
+            assert!(tag.starts_with(&format!("{expected}\"")), "{listed}");
+        }
+
         assert_eq!(install(&["--tag", "v2.72.0"]).status.code(), Some(2));
         let older = install(&["--tag", "v2.1.0"]);
         assert!(said(&older).contains("is not newer than"), "{older:?}");
