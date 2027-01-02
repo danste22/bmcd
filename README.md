@@ -491,10 +491,11 @@ tree refuses to start.
 
 The simulated board lives in `/run/bmcd-sim`. As an ordinary user, set
 `BMCD_SIM_ROOT` to an empty directory you can write, for example
-`BMCD_SIM_ROOT=$PWD/target/sim`. Keep nothing of your own there: bmcd deletes
-what is in it when it starts a board. That user must be able to read
-`/etc/shadow`, for example through the group `shadow`: a login is checked
-against it.
+`BMCD_SIM_ROOT=$PWD/target/sim`. bmcd writes a marker there and refuses a
+directory that is not empty and does not already hold that marker. Keep
+nothing of your own there: bmcd deletes what is in it when it starts a board.
+That user must be able to read `/etc/shadow`, for example through the group
+`shadow`: a login is checked against it.
 
 A `stubbed` bmcd refuses to start as root: only the board is simulated. The
 password, SSH keys and the daemon's own settings are the real files of the

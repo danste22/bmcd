@@ -4,6 +4,11 @@
 # Docker can stop it.
 set -eu
 
+if [ "${BMCD_STUB_CONTAINER:-}" != 1 ]; then
+    echo "stubbed container refuses to start: set BMCD_STUB_CONTAINER=1" >&2
+    exit 1
+fi
+
 if [ ! -e /dev/console ]; then
     ln -sf /proc/self/fd/1 /dev/console
 fi

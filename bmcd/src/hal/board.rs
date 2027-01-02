@@ -35,6 +35,12 @@ pub fn is_legacy_board() -> bool {
     std::fs::read_to_string("/proc/device-tree/model").is_ok_and(|model| model.contains("v2.4"))
 }
 
+/// Seconds since the BMC booted, as `/proc/uptime` gives it.
+pub fn uptime_seconds() -> Option<f64> {
+    let uptime = std::fs::read_to_string("/proc/uptime").ok()?;
+    uptime.split_whitespace().next()?.parse().ok()
+}
+
 /// Model, hardware revision and factory serial as the EEPROM holds them,
 /// padding included.
 pub fn eeprom_fields() -> io::Result<[String; 3]> {

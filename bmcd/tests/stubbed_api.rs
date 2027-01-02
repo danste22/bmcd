@@ -738,19 +738,56 @@ async fn walk_restarts(bmc: &Bmc) {
         .await;
     let changed = bmc.get("/api/bmc/usb").await;
     assert_ne!(changed, usb);
+    let before_reload = uptimes(bmc).await;
     bmc.post("/api/bmc/reload", json!({})).await;
     bmc.wait_restart().await;
     assert_eq!(bmc.get("/api/bmc/usb").await, changed);
     assert_state_is_kept(bmc).await;
     assert!(!has_booted(bmc).await, "a reload leaves the nodes alone");
+    let after_reload = uptimes(bmc).await;
+    assert!(
+        after_reload.0 >= before_reload.0,
+        "reload health {} < {}",
+        after_reload.0,
+        before_reload.0
+    );
+    assert!(
+        after_reload.1 >= before_reload.1,
+        "reload metrics {} < {}",
+        after_reload.1,
+        before_reload.1
+    );
 
     for reboot in [json!({}), json!({"fel": true})] {
+        let started = Instant::now();
         bmc.post("/api/bmc/reboot", reboot).await;
         bmc.wait_restart().await;
         assert_state_is_kept(bmc).await;
         // v2.4 has no latches: the node lost its power with the BMC, and the
         // daemon switched it on again.
         assert_eq!(has_booted(bmc).await, is_legacy());
+        let health = bmc.get("/api/bmc/health").await["uptime_seconds"]
+            .as_f64()
+            .expect("health uptime");
+        let elapsed = started.elapsed().as_secs_f64();
+        assert!(
+            health <= elapsed + 1.0,
+            "reboot health {health} > {elapsed}"
+        );
+        loop {
+            let metrics = bmc.get("/api/bmc/network/switch/metrics").await["uptime"]
+                .as_f64()
+                .expect("metrics uptime");
+            let elapsed = started.elapsed().as_secs_f64();
+            if metrics <= elapsed + 1.0 {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(15),
+                "reboot metrics {metrics} > {elapsed}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 }
 
@@ -777,6 +814,17 @@ async fn walk_updates(bmc: &Bmc) {
     assert_eq!(slots["running"]["version"], "v9.9.9");
     assert_eq!(slots["update_staged"], false);
     assert_state_is_kept(bmc).await;
+}
+
+/// Health and the switch metrics, which have to share one clock.
+async fn uptimes(bmc: &Bmc) -> (f64, f64) {
+    let health = bmc.get("/api/bmc/health").await["uptime_seconds"]
+        .as_f64()
+        .expect("health uptime");
+    let metrics = bmc.get("/api/bmc/network/switch/metrics").await["uptime"]
+        .as_f64()
+        .expect("metrics uptime");
+    (health, metrics)
 }
 
 /// Whether node 1 has got power since the daemon started.
