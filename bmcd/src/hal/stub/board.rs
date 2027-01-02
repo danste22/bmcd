@@ -166,24 +166,33 @@ pub fn is_legacy_board() -> bool {
 pub fn uptime_seconds() -> Option<f64> {
     ensure_clock().ok()?;
     let text = fs::read_to_string(path(CLOCK)).ok()?;
-    let started: u64 = text.lines().nth(1)?.parse().ok()?;
-    let now = crate::utils::get_boottime_secs()?;
-    Some(now.saturating_sub(started) as f64)
+    let started: f64 = text.lines().nth(1)?.parse().ok()?;
+    // Hundredths, as `/proc/uptime` has them.
+    Some(((boottime()? - started).max(0.0) * 100.0).floor() / 100.0)
+}
+
+/// `CLOCK_BOOTTIME` with its fraction. `utils::get_boottime_secs` has whole
+/// seconds only.
+fn boottime() -> Option<f64> {
+    use nix::time::{clock_gettime, ClockId};
+    let now = clock_gettime(ClockId::CLOCK_BOOTTIME).ok()?;
+    Some(now.tv_sec() as f64 + now.tv_nsec() as f64 / 1e9)
 }
 
 /// Where the simulated clock is kept: the computer's boot id, then the
-/// boot-time second this simulated boot started.
+/// boot time at which this simulated boot started.
 const CLOCK: &str = "/proc/bmcd-boot";
 
 /// Starts the clock, or starts it again when the computer has rebooted.
 /// A daemon reload leaves it alone.
 fn ensure_clock() -> io::Result<()> {
     let id = crate::utils::get_boot_id().ok_or_else(|| io::Error::other("no boot id"))?;
-    let now = crate::utils::get_boottime_secs().ok_or_else(|| io::Error::other("no boot time"))?;
+    let now = boottime().ok_or_else(|| io::Error::other("no boot time"))?;
     let file = path(CLOCK);
     if let Ok(text) = fs::read_to_string(&file) {
         let mut lines = text.lines();
-        if lines.next() == Some(id.as_str()) && lines.next().and_then(|s| s.parse::<u64>().ok()).is_some()
+        if lines.next() == Some(id.as_str())
+            && lines.next().is_some_and(|s| s.parse::<f64>().is_ok())
         {
             return Ok(());
         }
@@ -591,6 +600,19 @@ mod tests {
         let second = uptime_seconds().expect("uptime");
         assert!(second >= first, "{second} < {first}");
         assert!(second >= 1.0, "{second}");
+    }
+
+    /// Whole seconds cannot grow three times within one.
+    #[test]
+    fn the_uptime_has_fractions_of_a_second() {
+        let _dir = simulated_board();
+        let mut last = uptime_seconds().expect("uptime");
+        for _ in 0..3 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let now = uptime_seconds().expect("uptime");
+            assert!(now > last, "{now} after {last}");
+            last = now;
+        }
     }
 
     #[test]
