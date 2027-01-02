@@ -219,8 +219,10 @@ jobs:
           set -eu
           docker run -d --name stub -e BMCD_STORAGE_FAILED=1 \
             -p 127.0.0.1:8443:443 bmcd-stubbed
-          BMCD_STUB_URL=https://127.0.0.1:8443 \
-            cargo test --locked -p bmcd --test stubbed_api -- --ignored --exact stubbed_storage_repair_walk
+          out=$(BMCD_STUB_URL=https://127.0.0.1:8443 \
+            cargo test --locked -p bmcd --test stubbed_api -- --ignored --exact stubbed_storage_repair_walk)
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -q "test stubbed_storage_repair_walk ... ok"
           docker rm -f stub
 
       - name: a CA and a collector
@@ -229,8 +231,10 @@ jobs:
           compose() { docker compose -f stubbed/compose.yaml "$@"; }
           compose up -d
           compose cp pebble:/test/certs/pebble.minica.pem "$RUNNER_TEMP/ca.pem"
-          BMCD_STUB_URL=https://127.0.0.1:8443 BMCD_STUB_CA=$RUNNER_TEMP/ca.pem \
-            cargo test --locked -p bmcd --test stubbed_api -- --ignored --exact stubbed_servers_walk
+          out=$(BMCD_STUB_URL=https://127.0.0.1:8443 BMCD_STUB_CA=$RUNNER_TEMP/ca.pem \
+            cargo test --locked -p bmcd --test stubbed_api -- --ignored --exact stubbed_servers_walk)
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -q "test stubbed_servers_walk ... ok"
           compose down -v
 
       - name: server logs

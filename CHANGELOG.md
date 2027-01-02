@@ -46,7 +46,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **CI walks the stubbed container's API as each of the four board revisions**,
   then from a factory start, through a storage repair, and with a CA and a
   collector beside it (`stubbed/compose.yaml`). Together the walks call every
-  operation of the API description.
+  operation of the API description. CI checks that each of those walks ran.
 
 ## [2.62.1] — 2027-01-01
 
