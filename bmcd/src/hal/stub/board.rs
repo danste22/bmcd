@@ -23,7 +23,10 @@ use std::sync::Mutex;
 const DEFAULT_SIM_ROOT: &str = "/run/bmcd-sim";
 /// What is in the simulation root. A directory with anything else in it is not
 /// one, and `BMCD_SIM_ROOT` must not name it.
-const OURS: [&str; 2] = ["cmdline", "sys"];
+const OURS: [&str; 3] = ["bmcd-sim", "cmdline", "sys"];
+/// Written by bmcd once the directory is accepted. A non-empty directory
+/// without it is somebody else's, even if the names look familiar.
+const MARKER: &str = "bmcd-sim";
 
 const DEVICE_TREE_MODEL: &str = "/proc/device-tree/model";
 /// Set to `1` by a container made for the stub, where root owns nothing but
@@ -190,12 +193,19 @@ fn lay_out(revision: Revision) -> io::Result<()> {
     let root = sim_root();
     fs::create_dir_all(&root)?;
     refuse_a_foreign_directory(&root)?;
+    mark_as_ours(&root)?;
     populate_sysfs(revision)
 }
 
 fn refuse_a_foreign_directory(root: &Path) -> io::Result<()> {
+    let mut empty = true;
+    let mut marked = false;
     for entry in fs::read_dir(root)? {
+        empty = false;
         let name = entry?.file_name();
+        if name == MARKER {
+            marked = true;
+        }
         if !OURS.iter().any(|ours| name == *ours) {
             return Err(io::Error::other(format!(
                 "it holds {}, which is not the simulation's",
@@ -203,7 +213,16 @@ fn refuse_a_foreign_directory(root: &Path) -> io::Result<()> {
             )));
         }
     }
+    if !empty && !marked {
+        return Err(io::Error::other(
+            "it is not empty and does not hold the simulation's marker",
+        ));
+    }
     Ok(())
+}
+
+fn mark_as_ours(root: &Path) -> io::Result<()> {
+    fs::write(root.join(MARKER), "")
 }
 
 /// A v2.5 for one test, on its own thread.
@@ -366,6 +385,20 @@ mod tests {
         let refusal = lay_out(Revision::V25).unwrap_err().to_string();
         assert!(refusal.contains("Documents"), "{refusal}");
         assert!(dir.path().join("sys").exists());
+    }
+
+    #[test]
+    fn a_directory_that_holds_only_sys_is_left_alone() {
+        let dir = tempfile::TempDir::with_prefix("bmcd-sim").expect("tempdir");
+        name_root(dir.path().to_path_buf());
+        fs::create_dir(dir.path().join("sys")).unwrap();
+        fs::write(dir.path().join("sys/keep"), "mine\n").unwrap();
+        let refusal = lay_out(Revision::V25).unwrap_err().to_string();
+        assert!(!refusal.is_empty(), "{refusal}");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("sys/keep")).unwrap(),
+            "mine\n"
+        );
     }
 
     #[tokio::test]

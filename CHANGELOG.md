@@ -20,7 +20,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Turing Pi device tree refuses to start. So does one started as root, except
   in a container that sets `BMCD_STUB_CONTAINER=1`: passwords and SSH keys are
   not simulated. The simulated board is kept in `/run/bmcd-sim`, or in the
-  directory `BMCD_SIM_ROOT` names.
+  directory `BMCD_SIM_ROOT` names. That directory is refused unless it is
+  empty or already holds the marker bmcd writes there.
 
 ## [2.62.1] — 2027-01-01
 
