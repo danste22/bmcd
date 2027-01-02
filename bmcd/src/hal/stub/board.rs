@@ -32,7 +32,10 @@ const VOLATILE: [&str; 10] = [
 ];
 /// What else is in the simulation root. A directory with anything beyond the
 /// two lists is not one, and `BMCD_SIM_ROOT` must not name it.
-const KEPT: [&str; 4] = ["booted", "calls.log", "cmdline", "state"];
+const KEPT: [&str; 5] = ["bmcd-sim", "booted", "calls.log", "cmdline", "state"];
+/// Written by bmcd once the directory is accepted. A non-empty directory
+/// without it is somebody else's, even if the names look familiar.
+const MARKER: &str = "bmcd-sim";
 
 /// What reboots the simulated board. The `shutdown` of the computer it runs on
 /// is never called.
@@ -242,8 +245,13 @@ pub fn start(arguments: &ArgMatches) -> anyhow::Result<()> {
 fn lay_out(revision: Revision) -> io::Result<()> {
     let root = sim_root();
     fs::create_dir_all(&root)?;
-    fs::create_dir_all(state_dir())?;
     refuse_a_foreign_directory(&root)?;
+    mark_as_ours(&root)?;
+    fs::create_dir_all(state_dir())?;
+    let cmdline = path("cmdline");
+    if !cmdline.exists() {
+        fs::write(cmdline, "")?;
+    }
 
     let booted = root.join("booted");
     let same_board = fs::read_to_string(&booted).is_ok_and(|was| was.trim() == revision.as_str());
@@ -273,8 +281,14 @@ fn lay_out(revision: Revision) -> io::Result<()> {
 }
 
 fn refuse_a_foreign_directory(root: &Path) -> io::Result<()> {
+    let mut empty = true;
+    let mut marked = false;
     for entry in fs::read_dir(root)? {
+        empty = false;
         let name = entry?.file_name();
+        if name == MARKER {
+            marked = true;
+        }
         if !VOLATILE.iter().chain(&KEPT).any(|ours| name == *ours) {
             return Err(io::Error::other(format!(
                 "it holds {}, which is not the simulation's",
@@ -282,7 +296,16 @@ fn refuse_a_foreign_directory(root: &Path) -> io::Result<()> {
             )));
         }
     }
+    if !empty && !marked {
+        return Err(io::Error::other(
+            "it is not empty and does not hold the simulation's marker",
+        ));
+    }
     Ok(())
+}
+
+fn mark_as_ours(root: &Path) -> io::Result<()> {
+    fs::write(root.join(MARKER), "")
 }
 
 /// Removes a file, a link or a directory. That it is not there is fine.
@@ -491,6 +514,26 @@ mod tests {
         let refusal = lay_out(Revision::V25).unwrap_err().to_string();
         assert!(refusal.contains("Documents"), "{refusal}");
         assert!(dir.path().join("sys").exists());
+    }
+
+    #[test]
+    fn lay_out_writes_the_command_line() {
+        let dir = simulated_board();
+        assert!(dir.path().join("cmdline").exists());
+    }
+
+    #[test]
+    fn a_directory_that_holds_only_sys_is_left_alone() {
+        let dir = tempfile::TempDir::with_prefix("bmcd-sim").expect("tempdir");
+        name_root(dir.path().to_path_buf());
+        fs::create_dir(dir.path().join("sys")).unwrap();
+        fs::write(dir.path().join("sys/keep"), "mine\n").unwrap();
+        let refusal = lay_out(Revision::V25).unwrap_err().to_string();
+        assert!(!refusal.is_empty(), "{refusal}");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("sys/keep")).unwrap(),
+            "mine\n"
+        );
     }
 
     #[tokio::test]

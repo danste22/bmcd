@@ -20,19 +20,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Turing Pi device tree refuses to start. So does one started as root, except
   in a container that sets `BMCD_STUB_CONTAINER=1`: passwords and SSH keys are
   not simulated. The simulated board is kept in `/run/bmcd-sim`, or in the
-  directory `BMCD_SIM_ROOT` names.
+  directory `BMCD_SIM_ROOT` names. That directory is refused unless it is
+  empty or already holds the marker bmcd writes there.
 - **A stubbed container serves the API without a board.**
   `Dockerfile.stubbed` builds bmcd with `--features stubbed` and starts it
   the way the board does, through the real `S94bmcd` and certificate
   generator from BMC-Firmware. The first start sets `root`'s password;
-  `BMCD_FACTORY_PASSWORD=1` starts on the factory password. This is not a
-  board and not `bmcd-api-mock`.
+  `BMCD_FACTORY_PASSWORD=1` starts on the factory password. The entrypoint
+  refuses to start unless `BMCD_STUB_CONTAINER=1`. This is not a board and
+  not `bmcd-api-mock`. CI checks that `stubbed/firmware-ref` is on `hive`
+  and that each walk actually ran.
 - **The stubbed container has consoles, a network, TLS and restarts.** A node
   answers on its console while it has power. Switch, QoS, address and host name
   can be changed, tried and confirmed without touching the container's own
   network. Deleting a certificate runs the board's generator, a reload the
   board's `S94bmcd restart`. Through a reboot the nodes stay on from v2.5; on
   v2.4 they lose their power and are switched on again.
+
+## [2.62.1] — 2027-01-01
 
 ### Fixed
 
@@ -43,7 +48,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   writes them when it is told to stop. It waits at most three seconds for that,
   so a write that hangs does not keep it from stopping, and a daemon that starts
   waits as long for the one before it, so a restart of `bmcd` alone keeps the
-  change too.
+  change too. Found and fixed by
+  [@danste22](https://github.com/danste22). Thank you!
+- **The line with the version of the daemon is also sent over OpenTelemetry.** It
+  was logged before the sender had started, so the first line at every start
+  was missing there. The system log always had it.
 
 ## [2.62.0] — 2027-01-01
 

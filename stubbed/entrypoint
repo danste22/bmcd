@@ -4,6 +4,11 @@
 # Docker can stop it.
 set -eu
 
+if [ "${BMCD_STUB_CONTAINER:-}" != 1 ]; then
+    echo "stubbed container refuses to start: set BMCD_STUB_CONTAINER=1" >&2
+    exit 1
+fi
+
 if [ ! -e /dev/console ]; then
     ln -sf /proc/self/fd/1 /dev/console
 fi
@@ -14,7 +19,6 @@ mkdir -p /run/bmcd-sim
 find /run/bmcd-sim -mindepth 1 -delete
 
 mkdir -p /etc/ssl/certs /srv/bmcd/www
-: > /run/bmcd-sim/cmdline
 
 # First start: no password is in the image. A later start keeps whatever
 # the API changed.
