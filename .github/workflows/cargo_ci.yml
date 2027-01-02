@@ -231,14 +231,14 @@ jobs:
 
       - name: a CA and a collector
         run: |
-          set -eu
+          set -euo pipefail
           compose() { docker compose -f stubbed/compose.yaml "$@"; }
           compose up -d
           compose cp pebble:/test/certs/pebble.minica.pem "$RUNNER_TEMP/ca.pem"
-          out=$(BMCD_STUB_URL=https://127.0.0.1:8443 BMCD_STUB_CA=$RUNNER_TEMP/ca.pem \
-            cargo test --locked -p bmcd --test stubbed_api -- --ignored --exact stubbed_servers_walk)
-          printf '%s\n' "$out"
-          printf '%s\n' "$out" | grep -q "test stubbed_servers_walk ... ok"
+          BMCD_STUB_URL=https://127.0.0.1:8443 BMCD_STUB_CA=$RUNNER_TEMP/ca.pem \
+            cargo test --locked -p bmcd --test stubbed_api -- --ignored --exact stubbed_servers_walk \
+            | tee "$RUNNER_TEMP/walk.log"
+          grep -q "test stubbed_servers_walk ... ok" "$RUNNER_TEMP/walk.log"
           compose down -v
 
       - name: server logs
