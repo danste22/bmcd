@@ -491,10 +491,11 @@ tree refuses to start.
 
 The simulated board lives in `/run/bmcd-sim`. As an ordinary user, set
 `BMCD_SIM_ROOT` to an empty directory you can write, for example
-`BMCD_SIM_ROOT=$PWD/target/sim`. Keep nothing of your own there: bmcd deletes
-what is in it when it starts a board. That user must be able to read
-`/etc/shadow`, for example through the group `shadow`: a login is checked
-against it.
+`BMCD_SIM_ROOT=$PWD/target/sim`. bmcd writes a marker there and refuses a
+directory that is not empty and does not already hold that marker. Keep
+nothing of your own there: bmcd deletes what is in it when it starts a board.
+That user must be able to read `/etc/shadow`, for example through the group
+`shadow`: a login is checked against it.
 
 A `stubbed` bmcd refuses to start as root: only the board is simulated. The
 password, SSH keys and the daemon's own settings are the real files of the
@@ -577,7 +578,8 @@ BMCD_STUB_URL=https://127.0.0.1:8443 BMCD_STUB_REVISION=v2.5 \
 certificate from the file that `BMCD_STUB_CA` names:
 `docker compose -f stubbed/compose.yaml cp pebble:/test/certs/pebble.minica.pem ca.pem`.
 
-Two tests run the board's `osunstage` and need a checkout of BMC-Firmware:
+Three tests run the board's `osunstage` and `tpi-selfupdate` and need a
+checkout of BMC-Firmware:
 
 ```
 BMCD_FIRMWARE_SBIN=/path/to/BMC-Firmware/tp2bmc/board/tp2bmc/overlay/sbin \
