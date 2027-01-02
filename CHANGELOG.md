@@ -41,7 +41,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   from a fixed list, or an image of your own, can be staged and taken back. A
   reboot starts it, and the board's own `S99postupdate` keeps it or goes back.
   A node can be flashed, and `BMCD_STORAGE_FAILED=1` starts a board whose
-  storage needs the repair. Nothing is fetched from a network.
+  storage needs the repair. Nothing is fetched from a network. Ordering of
+  versions is the board's own `tpi-selfupdate`.
 
 ## [2.62.1] — 2027-01-01
 

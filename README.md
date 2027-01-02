@@ -553,7 +553,8 @@ try the storage repair. The repair restarts the board with empty settings. The
 password is then the factory password `turing`, as on a board, and has to be
 changed first.
 
-Two tests run the board's `osunstage` and need a checkout of BMC-Firmware:
+Three tests run the board's `osunstage` and `tpi-selfupdate` and need a
+checkout of BMC-Firmware:
 
 ```
 BMCD_FIRMWARE_SBIN=/path/to/BMC-Firmware/tp2bmc/board/tp2bmc/overlay/sbin \

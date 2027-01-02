@@ -298,6 +298,10 @@ mod tests {
             .env("STAGING_DIRS", &settings)
             .env("VERDICT_MARK", root.join("run/postupdate-verdict"))
             .env("STAGE_LOCK_HELD", "1")
+            .env(
+                "TPI_SELFUPDATE_LIB_PATH",
+                Path::new(&real).join("tpi-selfupdate"),
+            )
             .output()
             .unwrap_or_else(|e| panic!("{program}: {e}"))
     }
@@ -361,5 +365,25 @@ mod tests {
         let refused = run("osupdate", &[image.to_str().unwrap()]);
         assert_eq!(refused.status.code(), Some(2), "{refused:?}");
         assert!(!is_staged());
+    }
+
+    /// A locally built image is not a version. The list says so, and does not
+    /// invent a `local` release. `--check` still offers a real tag.
+    #[test]
+    #[ignore = "needs BMCD_FIRMWARE_SBIN, the board's own programs"]
+    fn board_programs_local_build_does_not_invent_an_order() {
+        let _dir = simulated_board();
+        fs::write(state_dir().join("os-release"), "VERSION=local\n").unwrap();
+        let listed = run("tpi-selfupdate", &["--list"]);
+        assert!(listed.status.success(), "{listed:?}");
+        let list = String::from_utf8_lossy(&listed.stdout);
+        assert!(list.contains("\"relation\":\"unknown\""), "{list}");
+        assert!(!list.contains("\"tag\":\"local\""), "{list}");
+
+        let checked = run("tpi-selfupdate", &["--check", "--json"]);
+        assert!(checked.status.success(), "{checked:?}");
+        let check = String::from_utf8_lossy(&checked.stdout);
+        assert!(check.contains("\"update_available\":true"), "{check}");
+        assert!(check.contains("\"running\":\"local\""), "{check}");
     }
 }

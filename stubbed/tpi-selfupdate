@@ -1,12 +1,30 @@
 #!/bin/sh
 # Fake tpi-selfupdate: the board's options, answers and refusals, with a
-# catalogue of its own. It never reaches a network.
+# catalogue of its own. Ordering comes from the board's own script, sourced
+# as a library. It never reaches a network.
 set -eu
 sim=${BMCD_SIM_ROOT:-/run/bmcd-sim}
 echo "tpi-selfupdate $*" >> "$sim/calls.log"
 
 log() { echo "tpi-selfupdate: $*" >&2; }
 die() { log "$*"; exit 1; }
+
+lib=${TPI_SELFUPDATE_LIB_PATH:-}
+if [ -z "$lib" ] && [ -n "${BMCD_FIRMWARE_SBIN:-}" ]; then
+    lib=$BMCD_FIRMWARE_SBIN/tpi-selfupdate
+fi
+if [ -z "$lib" ]; then
+    lib=/usr/libexec/bmcd-stub/tpi-selfupdate
+fi
+[ -f "$lib" ] || die "cannot find the board's tpi-selfupdate at $lib"
+
+load_lib() {
+    TPI_SELFUPDATE_LIB=1
+    export TPI_SELFUPDATE_LIB
+    # shellcheck disable=SC1090
+    . "$lib"
+}
+load_lib
 
 source='"repo":"excavador-turing/BMC-Firmware"'
 channel=stable
@@ -35,25 +53,15 @@ edge=v9.10.0-rc.1
 stable=v9.9.9
 older=v2.1.0
 
-# An order for the four, without comparing versions. Any other is as old as the
-# one a new board runs.
-age() {
-    case "$1" in
-        "$older") echo 0 ;;
-        "$stable") echo 2 ;;
-        "$edge") echo 3 ;;
-        *) echo 1 ;;
-    esac
-}
-
 # release TAG PRERELEASE
 release() {
-    newer=false current=false relation=older
-    if [ "$1" = "$running" ]; then
-        current=true relation=current
-    elif [ "$(age "$1")" -gt "$(age "$running")" ]; then
-        newer=true relation=newer
-    fi
+    relation=$(relation_to "$1" "$running")
+    newer=false
+    current=false
+    case "$relation" in
+        newer) newer=true ;;
+        current) current=true ;;
+    esac
     printf '{"tag":"%s","prerelease":%s,"newer":%s,"current":%s,"relation":"%s"}' \
         "$1" "$2" "$newer" "$current" "$relation"
 }
@@ -64,11 +72,13 @@ if [ "$mode" = list ]; then
     printf ','
     release "$stable" false
     printf ','
-    if [ "$(age "$running")" = 1 ]; then
-        release "$running" false
-        printf ','
-    fi
     release "$older" false
+    # A versioned running tag that is not in the catalogue is still offered,
+    # as the current one. `local` is not a version and is left out.
+    if is_versioned "$running" && [ "$running" != "$edge" ] && [ "$running" != "$stable" ] && [ "$running" != "$older" ]; then
+        printf ','
+        release "$running" false
+    fi
     printf ']}\n'
     exit 0
 fi
@@ -82,7 +92,9 @@ target=${tag:-$newest}
 
 if [ "$mode" = check ]; then
     available=false
-    [ "$(age "$target")" -le "$(age "$running")" ] || available=true
+    if [ "$target" != "$running" ] && is_newer "$target" "$running"; then
+        available=true
+    fi
     printf '{"channel":"%s",%s,"running":"%s","target":"%s","update_available":%s}\n' \
         "$channel" "$source" "$running" "$target" "$available"
     exit 0
@@ -95,7 +107,7 @@ esac
 if [ "$target" = "$running" ]; then
     log "already running $target"
     [ "$downgrade" -eq 1 ] || exit 2
-elif [ "$(age "$target")" -lt "$(age "$running")" ] && [ "$downgrade" -eq 0 ]; then
+elif ! is_newer "$target" "$running" && [ "$downgrade" -eq 0 ]; then
     die "$target is not newer than $running; pass --allow-downgrade to install it anyway"
 fi
 if fw_printenv -n nextboot >/dev/null 2>&1; then

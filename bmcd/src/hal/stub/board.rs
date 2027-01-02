@@ -562,7 +562,7 @@ mod tests {
         name_root(dir.path().to_path_buf());
         fs::create_dir(dir.path().join("sys")).unwrap();
         fs::write(dir.path().join("sys/keep"), "mine\n").unwrap();
-        let refusal = lay_out(Revision::V25).unwrap_err().to_string();
+        let refusal = lay_out(Revision::V25, false).unwrap_err().to_string();
         assert!(!refusal.is_empty(), "{refusal}");
         assert_eq!(
             fs::read_to_string(dir.path().join("sys/keep")).unwrap(),
@@ -576,7 +576,7 @@ mod tests {
         name_root(dir.path().to_path_buf());
         fs::create_dir(dir.path().join("dev")).unwrap();
         fs::write(dir.path().join("dev/keep"), "mine\n").unwrap();
-        let refusal = lay_out(Revision::V25).unwrap_err().to_string();
+        let refusal = lay_out(Revision::V25, false).unwrap_err().to_string();
         assert!(!refusal.is_empty(), "{refusal}");
         assert_eq!(
             fs::read_to_string(dir.path().join("dev/keep")).unwrap(),
@@ -589,7 +589,7 @@ mod tests {
         let _dir = simulated_board();
         let first = uptime_seconds().expect("uptime");
         std::thread::sleep(std::time::Duration::from_secs(1));
-        lay_out(Revision::V25).unwrap();
+        lay_out(Revision::V25, false).unwrap();
         let second = uptime_seconds().expect("uptime");
         assert!(second >= first, "{second} < {first}");
         assert!(second >= 1.0, "{second}");

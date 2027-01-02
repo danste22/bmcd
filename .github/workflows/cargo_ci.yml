@@ -142,7 +142,13 @@ jobs:
       - name: staging with the board's programs
         env:
           BMCD_FIRMWARE_SBIN: ${{ github.workspace }}/firmware/tp2bmc/board/tp2bmc/overlay/sbin
-        run: cargo test --locked -p bmcd --features stubbed --bin bmcd -- --ignored board_programs
+        run: |
+          set -eu
+          out=$(cargo test --locked -p bmcd --features stubbed --bin bmcd -- --ignored board_programs)
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -q "board_programs_stage_and_unstage ... ok"
+          printf '%s\n' "$out" | grep -q "board_programs_refuse_an_empty_image ... ok"
+          printf '%s\n' "$out" | grep -q "board_programs_local_build_does_not_invent_an_order ... ok"
 
       # The layers are kept between runs, so the dependencies are built again
       # only when a manifest changes.
