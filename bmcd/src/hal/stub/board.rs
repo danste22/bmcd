@@ -194,6 +194,10 @@ fn lay_out(revision: Revision) -> io::Result<()> {
     fs::create_dir_all(&root)?;
     refuse_a_foreign_directory(&root)?;
     mark_as_ours(&root)?;
+    let cmdline = path("cmdline");
+    if !cmdline.exists() {
+        fs::write(cmdline, "")?;
+    }
     populate_sysfs(revision)
 }
 
@@ -385,6 +389,12 @@ mod tests {
         let refusal = lay_out(Revision::V25).unwrap_err().to_string();
         assert!(refusal.contains("Documents"), "{refusal}");
         assert!(dir.path().join("sys").exists());
+    }
+
+    #[test]
+    fn lay_out_writes_the_command_line() {
+        let dir = simulated_board();
+        assert!(dir.path().join("cmdline").exists());
     }
 
     #[test]

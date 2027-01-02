@@ -26,8 +26,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `Dockerfile.stubbed` builds bmcd with `--features stubbed` and starts it
   the way the board does, through the real `S94bmcd` and certificate
   generator from BMC-Firmware. The first start sets `root`'s password;
-  `BMCD_FACTORY_PASSWORD=1` starts on the factory password. This is not a
-  board and not `bmcd-api-mock`.
+  `BMCD_FACTORY_PASSWORD=1` starts on the factory password. The entrypoint
+  refuses to start unless `BMCD_STUB_CONTAINER=1`. This is not a board and
+  not `bmcd-api-mock`. CI checks that `stubbed/firmware-ref` is on `hive`
+  and that each walk actually ran.
 
 ## [2.62.1] — 2027-01-01
 

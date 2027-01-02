@@ -124,6 +124,7 @@ jobs:
           ref=$(tr -d '[:space:]' < stubbed/firmware-ref)
           git clone --filter=blob:none https://github.com/excavador-turing/BMC-Firmware.git firmware
           git -C firmware checkout --detach "$ref"
+          git -C firmware merge-base --is-ancestor "$ref" origin/hive
 
       - name: rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
@@ -152,14 +153,41 @@ jobs:
           cache-from: type=gha,scope=stubbed
           cache-to: type=gha,scope=stubbed,mode=max
 
+      - name: refuse to start without the container mark
+        run: |
+          set -eu
+          docker rm -f stub >/dev/null 2>&1 || true
+          docker run -d --name stub -e BMCD_STUB_CONTAINER=0 bmcd-stubbed
+          stopped=
+          for _ in $(seq 1 20); do
+            if [ "$(docker inspect -f '{{.State.Status}}' stub)" = exited ]; then
+              stopped=1
+              break
+            fi
+            sleep 1
+          done
+          test -n "$stopped"
+          test "$(docker inspect -f '{{.State.ExitCode}}' stub)" = 1
+          diff=$(docker diff stub)
+          printf '%s\n' "$diff"
+          ! printf '%s\n' "$diff" | grep -E 'shadow|stub-initialized'
+          docker rm -f stub
+
       - name: walk each revision
         run: |
           set -eu
+          walk() {
+            name=$1
+            shift
+            out=$(cargo test --locked -p bmcd --test stubbed_api -- --ignored --exact "$name" "$@")
+            printf '%s\n' "$out"
+            printf '%s\n' "$out" | grep -q "test ${name} ... ok"
+          }
           for revision in v2.4 v2.5; do
             docker run -d --name stub -e BMCD_BOARD_REVISION=$revision \
               -p 127.0.0.1:8443:443 bmcd-stubbed
             BMCD_STUB_URL=https://127.0.0.1:8443 BMCD_STUB_REVISION=$revision \
-              cargo test --locked -p bmcd --test stubbed_api -- --ignored --exact stubbed_api_walk
+              walk stubbed_api_walk
             docker rm -f stub
           done
 
@@ -168,8 +196,10 @@ jobs:
           set -eu
           docker run -d --name stub -e BMCD_FACTORY_PASSWORD=1 \
             -p 127.0.0.1:8443:443 bmcd-stubbed
-          BMCD_STUB_URL=https://127.0.0.1:8443 \
-            cargo test --locked -p bmcd --test stubbed_api -- --ignored --exact stubbed_factory_walk
+          out=$(BMCD_STUB_URL=https://127.0.0.1:8443 \
+            cargo test --locked -p bmcd --test stubbed_api -- --ignored --exact stubbed_factory_walk)
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -q "test stubbed_factory_walk ... ok"
           docker rm -f stub
 
       - name: container log
