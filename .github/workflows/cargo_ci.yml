@@ -170,18 +170,22 @@ jobs:
           test "$(docker inspect -f '{{.State.ExitCode}}' stub)" = 1
           diff=$(docker diff stub)
           printf '%s\n' "$diff"
-          ! printf '%s\n' "$diff" | grep -E 'shadow|stub-initialized'
+          # Not `! grep`: `set -e` does not stop at a negated command.
+          if printf '%s\n' "$diff" | grep -E 'shadow|stub-initialized'; then
+            echo "::error::the password was set before the refusal"
+            exit 1
+          fi
           docker rm -f stub
 
       - name: walk each revision
         run: |
-          set -eu
+          set -euo pipefail
           walk() {
             name=$1
             shift
-            out=$(cargo test --locked -p bmcd --test stubbed_api -- --ignored --exact "$name" "$@")
-            printf '%s\n' "$out"
-            printf '%s\n' "$out" | grep -q "test ${name} ... ok"
+            cargo test --locked -p bmcd --test stubbed_api -- --ignored --exact "$name" "$@" \
+              | tee "$RUNNER_TEMP/walk.log"
+            grep -q "test ${name} ... ok" "$RUNNER_TEMP/walk.log"
           }
           for revision in v2.4 v2.5; do
             docker run -d --name stub -e BMCD_BOARD_REVISION=$revision \
@@ -193,13 +197,13 @@ jobs:
 
       - name: factory start
         run: |
-          set -eu
+          set -euo pipefail
           docker run -d --name stub -e BMCD_FACTORY_PASSWORD=1 \
             -p 127.0.0.1:8443:443 bmcd-stubbed
-          out=$(BMCD_STUB_URL=https://127.0.0.1:8443 \
-            cargo test --locked -p bmcd --test stubbed_api -- --ignored --exact stubbed_factory_walk)
-          printf '%s\n' "$out"
-          printf '%s\n' "$out" | grep -q "test stubbed_factory_walk ... ok"
+          BMCD_STUB_URL=https://127.0.0.1:8443 \
+            cargo test --locked -p bmcd --test stubbed_api -- --ignored --exact stubbed_factory_walk \
+            | tee "$RUNNER_TEMP/walk.log"
+          grep -q "test stubbed_factory_walk ... ok" "$RUNNER_TEMP/walk.log"
           docker rm -f stub
 
       - name: container log
